@@ -368,6 +368,17 @@ Prompt reading is the same with and without the drafter (it only takes the last 
 4k / 16k / 32k / 90k, against 918 / - / 835 / 682 before alpha2beta's packed XMX B-tile staging (PR #7: the
 GEMM weight tiles staged in the XMX packed layout; logits identical on Q4_K_XL, MATCH on Q2_K_XL).
 
+**HumanEval** (EvalPlus HumanEval+, 164 tasks, EvalPlus's chat instruction, greedy, reasoning effort low, up to
+4,096 tokens, through the server; the generated code run in a bubblewrap sandbox without network):
+
+| | HumanEval | HumanEval+ | generation | truncated |
+|---|---|---|---|---|
+| default (copy + DFlash2) | 94.5% (155) | 90.2% (148) | 92.1 tok/s (128.6k tokens in 23.3 min) | 5 |
+| speculative decoding off | 93.3% (153) | 89.6% (147) | 67.2 tok/s (130.9k tokens in 32.5 min) | 7 |
+
++37% on a standard benchmark, scores equal within the greedy near-tie noise (a batched check sums in another order,
+so a few answers differ; neither is more right on average).
+
 **Acceptance study** (NumPy reference of SGLang's DFlash2 on recorded traces, greedy draft scored against the
 temperature-1 samples), tokens per check with 7 drafted, full precision / 4-bit drafter:
 
