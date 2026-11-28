@@ -26,8 +26,14 @@ GGUF_REPO=unsloth/Inkling-2-Mini-GGUF
 BASE_REPO=thinkingmachines/Inkling-2-Mini
 # sha256 of the assets the server was validated with (both Apache-2.0, from $BASE_REPO)
 TOKENIZER_SHA=7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6
+# the DFlash2 draft model (speculative decoding, full-VRAM setups; Apache-2.0), pinned to the revision it was measured with
+DFLASH2_REPO=incoai/Inkling-2-Mini-DFlash2
+DFLASH2_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
+DFLASH2_CONFIG_SHA=d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa
+DFLASH2_WEIGHTS_SHA=217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee
 
 route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
+dflash2=1
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -43,6 +49,7 @@ Options:
   --ctx N            context length (default: the card's profile)
   --kv-bits 4|8      K/V cache precision (default: the card's profile)
   --port N           server port (default: 8082)
+  --no-dflash2       skip the DFlash2 draft model (speculative decoding; ~1 GB download, 0.3 GB of VRAM)
   --no-deps          do not install packages, only check
   --no-service       do not write the systemd service
   --no-start         write the service but do not start it
@@ -64,6 +71,7 @@ while [ $# -gt 0 ]; do
     --ctx) ctx=$2; shift ;;
     --kv-bits) kv=$2; shift ;;
     --port) port=$2; shift ;;
+    --no-dflash2) dflash2=0 ;;
     --no-deps) deps=0 ;;
     --no-service) service=0 ;;
     --no-start) start=0 ;;
@@ -235,6 +243,14 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     sz=$(curl -fsSL "https://huggingface.co/api/models/$GGUF_REPO/tree/main" 2>/dev/null |
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) to $models_dir"
+  fi
+  if [ -n "$offload" ] || [ "$route" = docker ]; then dflash2=0; fi
+  if [ $dflash2 = 1 ]; then
+    if [ -f "$DATA/dflash2/model.safetensors" ]; then
+      echo "  drafter:   DFlash2 (speculative decoding, ~+17% generation), already in $DATA/dflash2"
+    else
+      echo "  drafter:   download DFlash2 (1.0 GB) to $DATA/dflash2: speculative decoding, ~+17% generation, 0.3 GB of VRAM (--no-dflash2 skips it)"
+    fi
   fi
   if [ "$route" = docker ]; then
     echo "  build:     the arcangel image for $chip (docker compose build; the compiler stays in the build stage)"
@@ -468,6 +484,27 @@ else
   ok "$model"
 fi
 
+# the DFlash2 draft model: a folder with its config.json and model.safetensors, checked against the pinned hashes
+if [ -n "$offload" ]; then dflash2=0; fi
+if [ $dflash2 = 1 ]; then
+  d2=$DATA/dflash2
+  mkdir -p "$d2"
+  fetch_d2() {  # NAME SHA
+    local f=$d2/$1
+    if [ -f "$f" ] && echo "$2  $f" | sha256sum -c --status; then return 0; fi
+    curl -fL --retry 5 -C - -o "$f.part" "https://huggingface.co/$DFLASH2_REPO/resolve/$DFLASH2_REV/$1" || return 1
+    if ! echo "$2  $f.part" | sha256sum -c --status; then rm -f "$f.part"; return 1; fi
+    mv "$f.part" "$f"
+  }
+  echo "  DFlash2 draft model ($DFLASH2_REPO, 1.0 GB, resumes if interrupted)"
+  if fetch_d2 config.json $DFLASH2_CONFIG_SHA && fetch_d2 model.safetensors $DFLASH2_WEIGHTS_SHA; then
+    ok "DFlash2 ($d2)"
+  else
+    warn "could not download the DFlash2 draft model (checksum or network): continuing without it (run install.sh again to retry)"
+    dflash2=0
+  fi
+fi
+
 fi  # build_only
 
 # ------------------------------------------------------------------------------------------------------
@@ -498,9 +535,9 @@ probe=$(INK_OFFLOAD=$offload "$build/ink-probe" "$model" 2>&1) || {
 echo "$probe" | grep -E '^device:' | sed 's/^/  /'
 # VRAM estimate: weights + K/V cache (8 full-attention slots; the sliding-window slots are small) + ~0.45 GiB
 # of prompt buffers at 1024-token chunks + the engine's 0.5 GiB margin
-python3 - "$probe" "$ctx" "$kv" <<'PY' || true
+python3 - "$probe" "$ctx" "$kv" "$dflash2" <<'PY' || true
 import re, sys
-probe, ctx, kv = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+probe, ctx, kv, d2 = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
 w = float(re.search(r"^weights: ([0-9.]+) GiB", probe, re.M).group(1))
 off = re.search(r"^offloaded to system RAM: ([0-9.]+) GiB", probe, re.M)
 if off:
@@ -508,8 +545,9 @@ if off:
     print(f"  {float(off.group(1)):.1f} GiB of experts in system RAM (pinned)")
 m = re.search(r"memory ([0-9.]+) GiB total, ([0-9.]+) GiB free", probe)
 kvg = ctx * 8 * 2 * 1024 * (kv / 8 + 2 / 32) / 2**30
-need = w + kvg + 0.45 + 0.5
-print(f"  needs ~{need:.1f} GiB: weights {w:.1f}, {kv}-bit K/V cache {kvg:.1f}, buffers and margin 0.95")
+need = w + kvg + 0.45 + 0.5 + (0.32 if d2 else 0)
+print(f"  needs ~{need:.1f} GiB: weights {w:.1f}, {kv}-bit K/V cache {kvg:.1f}, buffers and margin 0.95"
+      + (", DFlash2 drafter 0.32" if d2 else ""))
 if m:
     total, free = float(m.group(1)), float(m.group(2))
     print(f"  the card has {total:.1f} GiB, {free:.1f} GiB free right now")
@@ -535,6 +573,9 @@ ARCANGEL_OFFLOAD=$offload
 # speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580).
 # Off with offloading (not supported there). Or a DSpark draft GGUF path (slower than plain on discrete cards).
 ARCANGEL_SPEC=$([ -z "$offload" ] && echo copy)
+# the DFlash2 draft model (full VRAM): guesses new text too, checked only when its confidence says it pays
+# (~+17% on top of copy drafting on a B580). "off" turns it off; the server also starts without it if it does not fit.
+ARCANGEL_DFLASH2=$([ $dflash2 = 1 ] && echo "$DATA/dflash2" || echo off)
 ARCANGEL_PORT=$port
 ARCANGEL_REASONING=low
 # ARCANGEL_STASH_RAM_GB=8   # host RAM for stashed conversations (default: a quarter of RAM)
