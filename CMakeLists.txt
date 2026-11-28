@@ -96,6 +96,9 @@ target_link_libraries(route-stats PRIVATE inkcore)
 add_executable(bench-spec tools/bench_spec.cpp)
 target_link_libraries(bench-spec PRIVATE inkcore)
 
+add_executable(bench-cpu-experts tests/bench_cpu_experts.cpp)
+target_link_libraries(bench-cpu-experts PRIVATE inkcore)
+
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)
 

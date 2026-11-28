@@ -121,6 +121,66 @@ __attribute__((target("avx2,fma"))) float dot_q8_avx2(const W & w, size_t row, i
     return hsum(acc);
 }
 
+// ---- multi-vector dots: one weight row against m <= 8 int8 vectors (xs[j], xds[j]); the row is decoded once
+
+void mdot_nvfp4_scalar(const W & w, size_t row, int cols, int m, const int8_t * const * xs, const float * const * xds, float * out) {
+    for (int j = 0; j < m; ++j) out[j] = dot_nvfp4_scalar(w, row, cols, xs[j], xds[j]);
+}
+void mdot_q8_scalar(const W & w, size_t row, int cols, int m, const int8_t * const * xs, const float * const * xds, float * out) {
+    for (int j = 0; j < m; ++j) out[j] = dot_q8_scalar(w, row, cols, xs[j], xds[j]);
+}
+
+__attribute__((target("avx2,fma"))) void mdot_nvfp4_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
+                                                         const float * const * xds, float * out) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *) tables::kvalues_fp4);
+    const __m256i lut = _mm256_set_m128i(lut128, lut128);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 acc[8];
+    for (int j = 0; j < 8; ++j) acc[j] = _mm256_setzero_ps();
+    for (int c = 0; c < cols / 32; ++c) {
+        const int b = c / 2, h = c % 2;
+        const __m128i raw = _mm_loadu_si128((const __m128i *) (v + 32 * b + 16 * h));
+        const __m128i lo = _mm_and_si128(raw, m4), hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);
+        const __m256i wv = _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi)));
+        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const __m256 sc = _mm256_set_m128(_mm_set1_ps(g_ue4m3[a[4 * b + 2 * h + 1]]), _mm_set1_ps(g_ue4m3[a[4 * b + 2 * h]]));
+        for (int j = 0; j < m; ++j) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * c));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), _mm256_set1_epi16(1));
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(sc, _mm256_set1_ps(xds[j][c])), acc[j]);
+        }
+    }
+    for (int j = 0; j < m; ++j) out[j] = hsum(acc[j]);
+}
+
+__attribute__((target("avx2,fma"))) void mdot_q8_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
+                                                      const float * const * xds, float * out) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    __m256 acc[8];
+    for (int j = 0; j < 8; ++j) acc[j] = _mm256_setzero_ps();
+    for (int b = 0; b < cols / 32; ++b) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *) (v + 32 * b));
+        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const float d = h2f(a + 2 * b);
+        for (int j = 0; j < m; ++j) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * b));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), _mm256_set1_epi16(1));
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xds[j][b]), acc[j]);
+        }
+    }
+    for (int j = 0; j < m; ++j) out[j] = hsum(acc[j]);
+}
+
+using MDotFn = void (*)(const W &, size_t, int, int, const int8_t * const *, const float * const *, float *);
+MDotFn mpick(uint32_t ktype, bool avx2) {
+    if (ktype == q::NVFP4R) return avx2 ? mdot_nvfp4_avx2 : mdot_nvfp4_scalar;
+    if (ktype == q::Q8_0R) return avx2 ? mdot_q8_avx2 : mdot_q8_scalar;
+    throw std::runtime_error("cpu experts: unsupported format");
+}
+
 using DotFn = float (*)(const W &, size_t, int, const int8_t *, const float *);
 DotFn pick(uint32_t ktype, bool avx2) {
     if (ktype == q::NVFP4R) return avx2 ? dot_nvfp4_avx2 : dot_nvfp4_scalar;
@@ -216,6 +276,85 @@ void CpuExperts::run(const W & gu, const float * gscale, const W & dn, const flo
                        wts[k] * (dscale ? dscale[ex] : 1.0f);
             }
             y[i] = acc;
+        }
+    });
+}
+
+void CpuExperts::run_batch(const W & gu, const float * gscale, const W & dn, const float * dscale, const float * x,
+                           const int32_t * ids, const float * wts, int n, int nu, int nff, int D, float beta, float lb, float * y) {
+    if (n == 1) return run(gu, gscale, dn, dscale, x, ids, wts, nu, nff, D, beta, lb, y);
+    if (n > 8) throw std::runtime_error("cpu experts: at most 8 tokens per batch");
+    const MDotFn gdot = mpick(gu.ktype, avx2_), ddot = mpick(dn.ktype, avx2_);
+    const int gcols = (int) gu.ne[0], rows_e = (int) gu.ne[1], dcols = (int) dn.ne[0];
+    xq_.resize((size_t) n * gcols);
+    xd_.resize((size_t) n * gcols / 32);
+    for (int t = 0; t < n; ++t)
+        quantize(x + (size_t) t * D, gcols, xq_.data() + (size_t) t * gcols, xd_.data() + (size_t) t * gcols / 32);
+    // group the (token, slot) pairs by expert (experts on the GPU, id < 0, are skipped)
+    bex_.clear();
+    bpairs_.clear();
+    boff_.assign(1, 0);
+    for (int i = 0; i < n * nu; ++i) {
+        const int e = ids[i];
+        if (e < 0 || std::find(bex_.begin(), bex_.end(), e) != bex_.end()) continue;
+        bex_.push_back(e);
+        for (int j = i; j < n * nu; ++j)
+            if (ids[j] == e) bpairs_.push_back(j);  // pair index = token * nu + slot; one per token at most
+        boff_.push_back((int) bpairs_.size());
+    }
+    const int ne = (int) bex_.size();
+    act_.assign((size_t) n * nu * nff, 0.0f);
+    // gate-up with SITU over (distinct expert, row): the expert's two rows once, against each of its tokens
+    parallel(ne * nff, [&](int b, int e) {
+        const int8_t * xs[8];
+        const float * xds[8];
+        float g[8], u[8];
+        for (int r = b; r < e; ++r) {
+            const int ei = r / nff, i = r % nff, ex = bex_[ei], p0 = boff_[ei], m = boff_[ei + 1] - p0;
+            for (int j = 0; j < m; ++j) {
+                const int t = bpairs_[p0 + j] / nu;
+                xs[j] = xq_.data() + (size_t) t * gcols;
+                xds[j] = xd_.data() + (size_t) t * gcols / 32;
+            }
+            const size_t r0 = (size_t) ex * rows_e;
+            gdot(gu, r0 + i, gcols, m, xs, xds, g);
+            gdot(gu, r0 + nff + i, gcols, m, xs, xds, u);
+            const float s = gscale ? gscale[ex] : 1.0f;
+            for (int j = 0; j < m; ++j) {
+                const float gg = g[j] * s, uu = u[j] * s;
+                const float gv = beta * std::tanh(gg / beta) * sigmoid(gg);
+                act_[(size_t) bpairs_[p0 + j] * nff + i] = gv * (lb > 0.0f ? lb * std::tanh(uu / lb) : uu);
+            }
+        }
+    });
+    aq_.resize((size_t) n * nu * dcols);
+    ad_.resize((size_t) n * nu * dcols / 32);
+    for (int pi = 0; pi < (int) bpairs_.size(); ++pi) {
+        const int p = bpairs_[pi];
+        quantize(act_.data() + (size_t) p * nff, dcols, aq_.data() + (size_t) p * dcols, ad_.data() + (size_t) p * dcols / 32);
+    }
+    // down over output rows: each row walks the distinct experts once, adding into each of their tokens
+    parallel(D, [&](int b, int e) {
+        const int8_t * xs[8];
+        const float * xds[8];
+        float o[8];
+        for (int i = b; i < e; ++i) {
+            float acc[8] = {};
+            for (int ei = 0; ei < ne; ++ei) {
+                const int ex = bex_[ei], p0 = boff_[ei], m = boff_[ei + 1] - p0;
+                for (int j = 0; j < m; ++j) {
+                    const int p = bpairs_[p0 + j];
+                    xs[j] = aq_.data() + (size_t) p * dcols;
+                    xds[j] = ad_.data() + (size_t) p * dcols / 32;
+                }
+                ddot(dn, (size_t) ex * D + i, dcols, m, xs, xds, o);
+                const float ds = dscale ? dscale[ex] : 1.0f;
+                for (int j = 0; j < m; ++j) {
+                    const int p = bpairs_[p0 + j];
+                    acc[p / nu] += o[j] * wts[p] * ds;
+                }
+            }
+            for (int t = 0; t < n; ++t) y[(size_t) t * D + i] = acc[t];
         }
     });
 }

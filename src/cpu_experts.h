@@ -26,6 +26,10 @@ public:
     // y[D] = sum_k wts[k] * dscale[e_k] * down_e(SITU(gate_e(x) * gscale, up_e(x) * gscale)), e_k = ids[k]
     void run(const W & gate_up, const float * gscale, const W & down, const float * dscale, const float * x,
              const int32_t * ids, const float * wts, int n_used, int n_ff, int D, float beta, float lb, float * y);
+    // The same for n <= 8 tokens at once (a speculative check): x [n][D], ids / wts [n][n_used], y [n][D]. The tokens
+    // are grouped by expert, so each distinct expert's rows are read from RAM once for all the tokens that chose it.
+    void run_batch(const W & gate_up, const float * gscale, const W & down, const float * dscale, const float * x,
+                   const int32_t * ids, const float * wts, int n, int n_used, int n_ff, int D, float beta, float lb, float * y);
     int threads() const { return (int) workers_.size() + 1; }
 
 private:
@@ -41,6 +45,7 @@ private:
     bool avx2_ = false;
     std::vector<int8_t> xq_, aq_;
     std::vector<float> xd_, ad_, act_;
+    std::vector<int32_t> bex_, bpairs_, boff_;  // batch: distinct experts, their (token, slot) pairs, offsets
 };
 
 }  // namespace ink
