@@ -259,6 +259,85 @@ batch costs (shared experts only, see above) a draft-then-verify cycle barely pa
 all in the prelude and coda, so the draft carries their full cost). Plain verify is slower in both setups.
 Not built.
 
+## DFlash2 drafter (2026-11-28)
+
+[incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) is a block-diffusion drafter
+trained for Inkling 2 Mini: 5 sliding-window layers over the target taps [5, 23, 41, 48], grouped dynamic convs
+around attention and the MLP, the target's embedding and LM head, and a rank-256 selector that walks one path through
+the top-16 candidates of 7 slots (SGLang's `DFlash2DraftModel`). `src/dflash2.cpp` runs it natively, from the BF16
+`model.safetensors` rounded to Q4 blocks at load (266 MiB; ~45 MiB of state).
+
+**Method.** `tests/dump_taps` saves a token sequence's taps; a NumPy reference of SGLang's forward pass measured
+acceptance on recorded temperature-1 traces (a greedy draft d is kept with p(d), the chance the trace sampled d);
+`tools/bench_spec` replays traces through the engine the way the server runs it and reports tok/s. The engine
+reproduces the reference (2.88 vs 2.89 tokens per check, new-code trace); a Q4 drafter costs 1-2% acceptance.
+
+**The policy is what makes it pay.** Checks are dear on this card (8 tokens = 3.4 decode steps at 2k, 4.0 at 80k:
+batched tokens share only some experts), so checking every draft loses on most text. But the selector's
+probability of its pick predicts acceptance well (0.98 at >= 0.99, 0.82 at 0.95-0.99, 0.21 at 0.2-0.4; fitting on
+three traces and testing on the other three gave the same speed). Each draft checks 0, 1, 3 or 7 tokens, whichever
+gives the most expected tokens per ms, from running averages of the measured step, check and draft costs per context
+range. On top: the rest of a draft is reused when the tokens since its anchor all matched it (~15-20% of drafts),
+and after a draft not worth checking the next 1, 2, 4 drafts are skipped.
+
+| B580, UD-Q2_K_XL, 4-bit KV | plain | DFlash2, check every draft (7) | DFlash2 + policy |
+|---|---|---|---|
+| replay, 6 traces (11.9k tokens) | 67.6 | 63 | 84.5 tok/s (+25%), every trace faster |
+| server, 6 requests x 2 seeds, 96k context, vs production (copy) 71.6 | | | 87.7 (+22%) with copy matches first |
+| server, 87k-token prompt, 300 tokens, vs production 44.9 | | | 45.7 |
+
+Per request type (server, vs copy-only production): new code +27%, explanations +20%, refactors +20%, edits
++31% (copy matches first, DFlash2 otherwise: 126 tok/s), TypeScript +31%, a prose-heavy answer +15%.
+
+**GPU sampling** (`src/sample.cpp`, also for copy drafting and plain decoding): the server copied every checked
+position's logits (200k floats) to Python and ran a NumPy softmax per position, up to ~8 ms per check of 8. Now
+Gumbel-max over the full vocabulary on the device, acceptance with p(d) and the residual without d (lossless for
+point-mass drafts); only token ids cross. Checked statistically (3,000 samples: frequencies within noise of the
+softmax, acceptance 1.10% vs p(d) 1.19%, tokens with p < 1e-5 sampled 328 times against 340 expected). Requests
+with top_p < 1 or top_k keep the Python path. Lesson: the Gumbel noise must be -log(-log1p(-w)), not
+-log(-log(u)): the fast-math log returns 0 for u near 1, the noise becomes +inf, and a random vocabulary token
+wins (junk in ~1 of 100 tokens in the first version; caught by reading the answers, not by the top-token test).
+Fixing it also raised the server result from 83.8 to 87.7 tok/s (junk tokens derailed drafts).
+
+**Draft cost: ~6 ms** (7 rows): LM head 2.3 ms, the drafter matmuls 1.5, attention 0.6, gate/up 0.6. Findings:
+- the first gate/up kernel kept its 8-token accumulators in private memory (1,536 bytes per thread): 466 -> 118 us
+  once the weight block is unpacked once per block and the token loop is small enough to unroll
+- DSpark's LM-head kernel loads each 32-byte Q4_KR group per 32-block and uses half: a lane per 64-value group
+  is 2x less traffic; the head is bound by re-reading the 7 activation rows (~4 GB of cache traffic per draft),
+  so a lane per output row (activations broadcast to the sub-group) took it from 2.73 to 2.27 ms
+- the same row-per-lane layout for the drafter's own matmuls is 5x slower (strided weight rows defeat coalescing)
+- top-16 over 200k: 7 work-groups (0.55 ms) -> two stages over the whole card (0.17 ms)
+- prompt chunks that end before the drafter's 2,048-token window are not injected (an 87k prompt reads as fast)
+
+**Rejected:** fp16 XMX for the checks' dense layers (the idea: 8 tokens in one XMX tile instead of 8x the DP4A
+work): 52.6 -> 80.9 ms for a check of 8. Converting the 2-8-bit weights to fp16 in local memory costs more than
+the DP4A multiply-adds it replaces; tiny matrices (router, loop controls) also spread over 1-2 of 20 cores. Only
+int8 XMX (weights stay int8, scales applied per 32-block) could pay.
+
+**Caveat (all speculative modes):** a batched check computes the same model with a different summation order
+(KL <= ~0.01 against single steps), so at temperature 0 a near-tie can come out the other way: greedy output with
+copy drafting already differs from no speculation within the first few dozen tokens, and DFlash2 checks more often.
+
+On by default for full-VRAM setups (the installer downloads it, pinned by revision and SHA-256; `run.sh` uses it
+when the folder is there; `ARCANGEL_DFLASH2=off`, `install.sh --no-dflash2` or `--no-spec-dflash2` turn it off).
+The server leaves ~330 MiB free for it while the engine sizes its prompt buffers, and serves without it if it
+still does not fit. Measured on the B580 only; the policy measures each card's costs, so on other cards it
+should at worst draft rarely.
+
+**Checks at depth (later the same day).** A profile of a check at 80k: full attention 21.2 ms for 2 tokens and
+33.8 ms for 8, against 5.8 ms in a decode step. The check's P.V gave each token its own sub-groups with 1-4
+dims per lane (1-byte loads); striped by key with a lane per 8 dims (coalesced rows, read once for all query rows)
+a check of 1 / 2 / 4 at 80k went from 1.87 / 2.11 / 2.77 to 1.35 / 1.63 / 2.36 decode steps, logits within the old
+kernel's own run-to-run spread. The cost averages also got steadier (10% per sample, samples clamped to 0.5-1.5x
+the estimate; 25% unclamped let single slow calls steer the policy). Final, server, temperature 1: six coding
+requests 88.3 tok/s (copy drafting alone 71.6, plain ~65); generation at depth on a file-heavy new-code task,
+default against speculative decoding off: short 79 / 67, 4k 67 / 65, 12k 64 / 63, 30k 63 / 58, 90k 48 / 46.
+
+**Next:** int8 XMX for the LM head (~1.5 ms of the draft) and the check's dense layers; the check's experts and
+attention at depth (a check of 8 is still 4.2 steps at 80k); arbitration between copy matches and DFlash2
+on refactors (copy proposals of code being changed are kept less often); the Docker route (the drafter folder
+is not mounted in the container yet).
+
 ## Offload setup (2026-11-24, UD-Q4_K_XL on the B580)
 
 - Placement: the 12 single-pass layers' experts (8.3 GiB) in pinned RAM: half of the expert bytes, a quarter

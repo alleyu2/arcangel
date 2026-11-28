@@ -5,9 +5,9 @@
 Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 140V integrated in Lunar Lake laptops. It serves an
 OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agents can use it directly.
 
-- **Fast.** On an Arc B580: 67 tok/s generation, still 48 tok/s with 90k tokens of context, prompts read at
-  650-950 tok/s, and ~100 tok/s when the model is copying code (speculative decoding). That is about twice
-  llama.cpp's generation speed on the same card, three times at 30k, and four times its prompt speed.
+- **Fast.** On an Arc B580: ~88 tok/s on coding work and ~120 when editing code (speculative decoding; 65-67
+  without), still 48 tok/s with 90k tokens of context, and prompts read at 700-980 tok/s. That is two to three times
+  llama.cpp's generation speed on the same card, three and a half times at 30k, and four times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB B580; the Pro cards' recipes go up to 1M (300k tested so far, on
   a B60).
 - **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
@@ -40,7 +40,8 @@ a plan, and after one "Go ahead?" it:
 
 1. installs the compiler and GPU runtime if they are missing (asks for your password), or builds a Docker image
 2. downloads the right model from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),
-   or reuses a copy already on disk
+   or reuses a copy already on disk, and the DFlash2 draft model for speculative decoding (full VRAM, 1 GB;
+   `--no-dflash2` skips it)
 3. builds the engine for your card (a few minutes)
 4. sets up the `arcangel` service and, if you use opencode, adds the model to it
 5. starts the server and checks that it answers
@@ -101,34 +102,46 @@ them, please report how it went.
 
 ### Arc B580 (12 GB), full VRAM
 
-UD-Q2_K_XL, 96k context, 4-bit K/V cache. Measured 2026-11-27 with `bench-decode` / `bench-prefill`, two runs
-each, within 1% of each other. llama.cpp (Vulkan, with its DSpark draft model) was run on the same card with
-the same model.
+UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (speculative decoding with copy drafting and
+DFlash2). Measured 2026-11-28 through the server at temperature 1. llama.cpp (Vulkan, with its DSpark draft
+model) was run on the same card with the same model.
 
-| Generation | ArcAngel | llama.cpp |
-|---|---|---|
-| short context | **67 tok/s** | 33-38 tok/s |
-| at 4k | **66** | |
-| at 12k | **64** | 17-21 (a real opencode session) |
-| at 30k | **60** | ~18 |
-| at 90k | **48** | does not fit |
+**Coding work** (six requests, two seeds each: new code, edits, refactors, explanations):
+
+| | new code | edits | refactors | explanations | all six |
+|---|---|---|---|---|---|
+| plain decoding | 65 tok/s | 65 tok/s | 65 tok/s | 65 tok/s | 65 tok/s |
+| copy drafting only | 65 | 96 | 71 | 64 | 72 |
+| **ArcAngel default** | **87** | **120** | **86** | **76** | **88 tok/s** |
+| llama.cpp | 33-38 | | | | |
+
+**Generation at depth**: a coding agent's context of source files read as tool output, then a request for new
+code (the hardest case for drafting: little to copy). Two seeds each; runs vary by about 5%.
+
+| Context | speculative decoding off | **ArcAngel default** | llama.cpp |
+|---|---|---|---|
+| short | 67 tok/s | **79 tok/s** | 33-38 tok/s |
+| 4k | 65 | **67** | |
+| 12k | 63 | **64** | 17-21 (a real opencode session) |
+| 30k | 58 | **63** | ~18 |
+| 90k | 46 | **48** | does not fit |
 
 | Prompt reading | ArcAngel | llama.cpp |
 |---|---|---|
-| 4k tokens | **949 tok/s** | ~225 tok/s |
-| 16k | **899** | |
-| 32k | **850** | |
-| 90k | **659** (137 s) | does not fit |
+| 4k tokens | **984 tok/s** | ~225 tok/s |
+| 16k | **943** | |
+| 32k | **883** | |
+| 90k | **705** (131 s) | does not fit |
 
-**Speculative decoding** (on by default in the full-VRAM setups) adds to that whenever the model repeats text
-from the conversation, as coding agents do when they rewrite a file or quote code in an edit. Measured
-through the server, temperature 1:
-
-| | copy-heavy edit | prose |
-|---|---|---|
-| plain decoding | 64 tok/s | 65 tok/s |
-| **copy drafting** (default) | **100 tok/s** | 65 tok/s |
-| DSpark draft model (opt-in) | 83 tok/s | 42 tok/s |
+**Speculative decoding** (on by default in the full-VRAM setups) guesses several tokens ahead and checks them in
+one batch, so the output is the same as without it, only faster. Two drafters work together: copy drafting
+repeats text from the conversation (file rewrites, quoted code in edits), and the
+[DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a small trained drafter for Inkling 2
+Mini, guesses new text too. Checks are expensive on this card, so a DFlash2 draft is only checked as far as its
+own confidence says will pay; deep in a long context, where checks cost more, it gains less. DFlash2 takes
+0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. The
+DSpark draft model is also supported (opt-in), but slower than plain decoding on discrete cards (83 tok/s on
+edits, 42 on prose). Details: [PERF.md](PERF.md#dflash2-drafter-2026-11-28).
 
 ### Arc B580, offload
 
@@ -136,9 +149,9 @@ UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 
 | | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), for comparison |
 |---|---|---|
-| Generation, short context | 44 tok/s | 67 tok/s |
-| Generation at 30k | 41 tok/s | 60 tok/s |
-| Prompt reading, 4k / 16k | 609 / 590 tok/s | 949 / 899 tok/s |
+| Generation, short context | 44 tok/s | 67 tok/s (79 with speculative decoding) |
+| Generation at 30k | 41 tok/s | 58 tok/s (63) |
+| Prompt reading, 4k / 16k | 609 / 590 tok/s | 984 / 943 tok/s |
 | Weights on the GPU / in RAM | 8.1 / 8.3 GiB | 8.5 / 0 GiB |
 
 The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)
@@ -215,6 +228,8 @@ listens on localhost only.
 | `ARCANGEL_REASONING` | default reasoning effort: `low` (the model's own default, `high`, is slow); requests can pass `reasoning_effort` |
 | `ARCANGEL_OFFLOAD` | offload setup: the layers whose experts stay in RAM |
 | `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (default for full VRAM) or the path of a DSpark GGUF; guesses per step (default 3) |
+| `ARCANGEL_DFLASH2` | the DFlash2 draft model's folder (default: the installer's, `~/.local/share/arcangel/dflash2`, when it is there); `off` turns it off |
+| `ARCANGEL_GPU_SAMPLE` | `0` samples on the CPU (Python) instead of the GPU; the GPU is used for requests without `top_p` / `top_k` |
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
@@ -335,7 +350,9 @@ layers run as 48 layer visits. ArcAngel is SYCL C++ on Level Zero:
 - **Expert offloading**: pinned host memory, AVX2 CPU kernels running alongside the GPU, a VRAM cache of the
   most-used experts, and the copy engine streaming offloaded experts in for prompts.
 - **Speculative decoding**: batched verification of 2-8 drafted tokens in recorded graphs, with expert kernels
-  that read each shared expert once; drafts from the conversation (copy drafting) or the DSpark draft model.
+  that read each shared expert once; drafts from the conversation (copy drafting) and the DFlash2 draft model
+  (5 block-diffusion layers over the target's hidden states, run natively at 4 bits), with a policy that checks
+  0, 1, 3 or 7 drafted tokens by the drafter's confidence and the measured costs; sampling on the GPU.
 
 [SPEC.md](SPEC.md) walks through the forward pass; [PERF.md](PERF.md) records what made it fast and what did
 not; [docs/](docs) holds the speculative-decoding design notes.
