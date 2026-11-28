@@ -272,8 +272,10 @@ runtime and the checksum-verified tokenizer and chat template; the model is moun
 
 **With the installer:** `./install.sh --docker` (or answer "Docker" when it asks) downloads the model, creates
 `.env` with `make .env` and fills in your card's recipe, builds the image, and sets up the `arcangel` service
-to run `docker compose up`. An existing `.env` is backed up and only its recipe keys (`MODELS_DIR`, `MODEL`,
-`N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_TARGETS`) are changed.
+to run `docker compose up`. For full-VRAM recipes it also puts the DFlash2 draft model next to the model (in the
+folder mounted at `/models`) and turns speculative decoding on. An existing `.env` is backed up and only its
+recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_TARGETS`, `ARCANGEL_SPEC`,
+`ARCANGEL_DFLASH2`) are changed.
 
 **By hand:**
 
@@ -294,6 +296,9 @@ to run `docker compose up`. An existing `.env` is backed up and only its recipe 
    - `N_CTX`, `KV_BITS`: the recipe's context and cache precision
    - `INK_OFFLOAD`: for the offload recipes, the layer ranges (the template shows the B60's)
    - `INK_AOT_TARGETS`: `bmg_g21` by default (B570, B580, Pro B50, Pro B60); `bmg_g31` for a Pro B70
+   - speculative decoding (full-VRAM recipes): `ARCANGEL_SPEC=copy`, and for the DFlash2 draft model put its
+     `config.json` and `model.safetensors` ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))
+     in `MODELS_DIR/dflash2` and set `ARCANGEL_DFLASH2=/models/dflash2`
 
 3. Build and start it:
 

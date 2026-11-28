@@ -894,13 +894,20 @@ def main():
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--max-tokens", type=int, default=8192)
-    ap.add_argument("--spec-copy", action="store_true", help="enable prompt-lookup copy-drafting speculative decoding")
-    ap.add_argument("--spec-dspark", default=None, help="path to dspark-Inkling-2-Mini GGUF for native speculative decoding")
-    ap.add_argument("--spec-dflash2", default=None,
+    # speculative decoding defaults from the environment (ARCANGEL_SPEC: copy or a DSpark GGUF; ARCANGEL_DFLASH2: the
+    # drafter's folder or off), so a container's env file can set them; run.sh passes them as flags
+    env_spec = os.environ.get("ARCANGEL_SPEC", "")
+    env_d2 = os.environ.get("ARCANGEL_DFLASH2", "")
+    env_d2 = None if env_d2.lower() in ("", "off", "none", "0", "no", "false") else env_d2
+    ap.add_argument("--spec-copy", action="store_true", default=env_spec == "copy",
+                    help="enable prompt-lookup copy-drafting speculative decoding (default: ARCANGEL_SPEC=copy)")
+    ap.add_argument("--spec-dspark", default=env_spec if env_spec.endswith(".gguf") else None,
+                    help="path to dspark-Inkling-2-Mini GGUF for native speculative decoding")
+    ap.add_argument("--spec-dflash2", default=env_d2,
                     help="folder with the DFlash2 drafter (config.json + model.safetensors of incoai/Inkling-2-Mini-DFlash2); "
-                         "combines with --spec-copy (copy matches first). run.sh passes the installer's folder by default")
+                         "combines with --spec-copy (copy matches first); default: ARCANGEL_DFLASH2")
     ap.add_argument("--no-spec-dflash2", action="store_true", help="do not use the DFlash2 drafter (overrides --spec-dflash2)")
-    ap.add_argument("--spec-draft-k", type=int, default=3, choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
+    ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
     server = Server(args)

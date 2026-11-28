@@ -94,6 +94,23 @@ ok() { echo "  ${G}ok${N} $*"; }
 warn() { echo "  ${Y}warning:${N} $*"; }
 die() { echo "${R}error:${N} $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+get_dflash2() {  # DIR: the DFlash2 draft model (config.json + model.safetensors) in DIR, checked against the pinned
+  # hashes; reuses a verified copy from the other route's folder (hard link, or a copy across filesystems)
+  local dir=$1 f n sha o
+  mkdir -p "$dir"
+  for n in config.json:$DFLASH2_CONFIG_SHA model.safetensors:$DFLASH2_WEIGHTS_SHA; do
+    sha=${n#*:} n=${n%%:*} f=$dir/$n
+    if [ -f "$f" ] && echo "$sha  $f" | sha256sum -c --status; then continue; fi
+    for o in "$DATA/dflash2/$n" "$models_dir/dflash2/$n"; do
+      if [ "$o" != "$f" ] && [ -f "$o" ] && echo "$sha  $o" | sha256sum -c --status; then ln -f "$o" "$f" 2>/dev/null || cp "$o" "$f"; break; fi
+    done
+    [ -f "$f" ] && echo "$sha  $f" | sha256sum -c --status && continue
+    echo "  downloading the DFlash2 draft model's $n ($DFLASH2_REPO; resumes if interrupted)"
+    curl -fL --retry 5 -C - -o "$f.part" "https://huggingface.co/$DFLASH2_REPO/resolve/$DFLASH2_REV/$n" || return 1
+    if ! echo "$sha  $f.part" | sha256sum -c --status; then rm -f "$f.part"; return 1; fi
+    mv "$f.part" "$f"
+  done
+}
 ask() {  # ask "question" default(y/n) -> 0 for yes
   local a d=$2
   if [ $yes = 1 ]; then [ "$d" = y ]; return; fi
@@ -244,13 +261,11 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) to $models_dir"
   fi
-  if [ -n "$offload" ] || [ "$route" = docker ]; then dflash2=0; fi
+  if [ -n "$offload" ]; then dflash2=0; fi
   if [ $dflash2 = 1 ]; then
-    if [ -f "$DATA/dflash2/model.safetensors" ]; then
-      echo "  drafter:   DFlash2 (speculative decoding, ~+17% generation), already in $DATA/dflash2"
-    else
-      echo "  drafter:   download DFlash2 (1.0 GB) to $DATA/dflash2: speculative decoding, ~+17% generation, 0.3 GB of VRAM (--no-dflash2 skips it)"
-    fi
+    d2plan=$DATA/dflash2
+    [ "$route" = docker ] && d2plan="the model's folder (mounted in the container)"
+    echo "  drafter:   DFlash2 for speculative decoding (1.0 GB, 0.3 GB of VRAM) in $d2plan (--no-dflash2 skips it)"
   fi
   if [ "$route" = docker ]; then
     echo "  build:     the arcangel image for $chip (docker compose build; the compiler stays in the build stage)"
@@ -484,22 +499,10 @@ else
   ok "$model"
 fi
 
-# the DFlash2 draft model: a folder with its config.json and model.safetensors, checked against the pinned hashes
+# the DFlash2 draft model, for speculative decoding (full VRAM)
 if [ -n "$offload" ]; then dflash2=0; fi
 if [ $dflash2 = 1 ]; then
-  d2=$DATA/dflash2
-  mkdir -p "$d2"
-  fetch_d2() {  # NAME SHA
-    local f=$d2/$1
-    if [ -f "$f" ] && echo "$2  $f" | sha256sum -c --status; then return 0; fi
-    curl -fL --retry 5 -C - -o "$f.part" "https://huggingface.co/$DFLASH2_REPO/resolve/$DFLASH2_REV/$1" || return 1
-    if ! echo "$2  $f.part" | sha256sum -c --status; then rm -f "$f.part"; return 1; fi
-    mv "$f.part" "$f"
-  }
-  echo "  DFlash2 draft model ($DFLASH2_REPO, 1.0 GB, resumes if interrupted)"
-  if fetch_d2 config.json $DFLASH2_CONFIG_SHA && fetch_d2 model.safetensors $DFLASH2_WEIGHTS_SHA; then
-    ok "DFlash2 ($d2)"
-  else
+  if get_dflash2 "$DATA/dflash2"; then ok "DFlash2 draft model ($DATA/dflash2)"; else
     warn "could not download the DFlash2 draft model (checksum or network): continuing without it (run install.sh again to retry)"
     dflash2=0
   fi
@@ -611,7 +614,8 @@ fi  # native route
 # ------------------------------------------------------------------------------------------------------
 # the Docker route: model, .env for compose.yaml, the image, the service. compose.yaml, the Makefile and
 # .env.example are used as they are; .env is created with `make .env`, and an existing one is backed up and
-# only its recipe keys (MODELS_DIR, MODEL, N_CTX, KV_BITS, INK_OFFLOAD, INK_AOT_TARGETS) are set.
+# only its recipe keys (MODELS_DIR, MODEL, N_CTX, KV_BITS, INK_OFFLOAD, INK_AOT_TARGETS, ARCANGEL_SPEC,
+# ARCANGEL_DFLASH2) are set.
 if [ "$route" = docker ]; then
 step "2/6 Model"
 if [ -z "$model" ]; then
@@ -632,6 +636,14 @@ else
   ok "$model"
 fi
 model=$(realpath "$model")
+# the DFlash2 draft model next to the model, inside the folder compose.yaml mounts at /models
+if [ -n "$offload" ]; then dflash2=0; fi
+if [ $dflash2 = 1 ]; then
+  if get_dflash2 "$(dirname "$model")/dflash2"; then ok "DFlash2 draft model ($(dirname "$model")/dflash2)"; else
+    warn "could not download the DFlash2 draft model (checksum or network): continuing without it (run install.sh again to retry)"
+    dflash2=0
+  fi
+fi
 
 step "3/6 Settings for compose.yaml ($REPO/.env)"
 # the render node of the Intel GPU (the first Intel one; set RENDER_NODE in .env on multi-GPU hosts)
@@ -662,7 +674,10 @@ set_env N_CTX "$ctx"
 set_env KV_BITS "$kv"
 if [ -n "$offload" ]; then set_env INK_OFFLOAD "$offload"; else unset_env INK_OFFLOAD; fi
 if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_TARGETS "$chip"; fi
-grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS)=' "$REPO/.env" | sed 's/^/    /'
+# speculative decoding (full VRAM): the server reads these from the container's environment
+if [ -z "$offload" ]; then set_env ARCANGEL_SPEC copy; else unset_env ARCANGEL_SPEC; fi
+set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
+grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2)=' "$REPO/.env" | sed 's/^/    /'
 
 step "4/6 Image (docker compose build)"
 docker compose --project-directory "$REPO" build 2>&1 | grep -E '^ *(Image|#[0-9]+ ERROR|ERROR)|failed' || true
