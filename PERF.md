@@ -5,15 +5,19 @@ oneAPI 2026.0, Unsloth UD-Q2_K_XL. Run-to-run noise is about ±10% on short runs
 >= 2k prompt tokens and repeat before trusting a difference. Correctness gate for every change:
 `test-forward MODEL ref/p1 prefill` (and `graph` for decode) must report MATCH with KL in the 0.001-0.002 range.
 
-## Where things stand (2026-11-27, Arc B580)
+## Where things stand (2026-11-28, Arc B580)
 
-| | llama.cpp Vulkan + DSpark | engine, full VRAM (Q2_K_XL) | engine, offload (Q4_K_XL) |
-|---|---|---|---|
-| decode, short context | 33-38 tok/s | 67 tok/s | 44 tok/s |
-| decode at 4k / 12k / 30k / 90k (4-bit KV) | ~18 tok/s at 30k | 66 / 64 / 60 / 48 tok/s | 41 at 30k |
-| decode, copy-heavy edit with copy drafting | | ~100 tok/s | (not with offloading) |
-| prompt 4k / 16k / 32k / 90k | ~225 tok/s at 4k | 949 / 899 / 850 / 659 tok/s | 609 / 590 at 4k / 16k |
-| context | 32k (drafter) / 64k | 96k (4-bit KV) | 96k (4-bit KV) |
+Through the server, temperature 1, 96k context, 4-bit KV. "Default" is the full-VRAM setup as installed: copy
+drafting + the DFlash2 draft model (see [DFlash2 drafter](#dflash2-drafter-2026-11-28)).
+
+| | llama.cpp Vulkan + DSpark | full VRAM (Q2_K_XL), default | full VRAM, speculative decoding off | offload (Q4_K_XL) |
+|---|---|---|---|---|
+| six coding requests x 2 seeds | | 88 tok/s | 65 tok/s | |
+| generation, short context (new code) | 33-38 tok/s | 79 | 67 | 44 |
+| generation at 4k / 12k / 30k / 90k (new code) | ~18 at 30k | 67 / 64 / 63 / 48 | 65 / 63 / 58 / 46 | 41 at 30k |
+| file rewrites (copy-heavy edits) | | ~120 | 65 | |
+| prompt 4k / 16k / 32k / 90k | ~225 at 4k | 984 / 943 / 883 / 705 | (same) | 609 / 590 at 4k / 16k |
+| context | 32k (drafter) / 64k | 96k | 96k | 96k |
 
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
@@ -216,7 +220,7 @@ uniform loads (`k_gate_up_l`: IQ2_S 1.48 -> 2.04 ms, slower for every format). W
 itself: a lossless re-encoding of the codebook formats into something cheaper to expand (e.g. a 4-bit
 sign+level code, ~1.6x the bytes) would trade memory for instructions; not tried.
 
-## Speculative decoding (2026-11-24: measured, simulated, not built)
+## Speculative decoding: first estimates (2026-11-24, before batched verification; superseded below)
 
 Copy drafting (prompt lookup) on 37 traced opencode requests (16k generated tokens, `ARCANGEL_TRACE` +
 `bench/draft_sim.py`): 1.90 / 2.08 / 2.18 tokens per step with 4 / 8 / 16 drafted tokens; tool calls that
@@ -332,6 +336,61 @@ kernel's own run-to-run spread. The cost averages also got steadier (10% per sam
 the estimate; 25% unclamped let single slow calls steer the policy). Final, server, temperature 1: six coding
 requests 88.3 tok/s (copy drafting alone 71.6, plain ~65); generation at depth on a file-heavy new-code task,
 default against speculative decoding off: short 79 / 67, 4k 67 / 65, 12k 64 / 63, 30k 63 / 58, 90k 48 / 46.
+
+### Final benchmarks (2026-11-28, B580, server, temperature 1)
+
+**Six coding requests**, two seeds each (`bench/requests`-style prompts at temperature 1: new code ~1,200 tokens,
+an edit returning a 150-line file with one function renamed, a B-tree explanation with a class and tests, a
+TypeScript LRU cache with tests, a refactor returning a whole file, mutex vs semaphore with C examples; all
+contexts under ~2k tokens). Token-weighted over the 12 runs:
+
+| tok/s | new code | edit | B-tree | TypeScript | refactor | explain | all |
+|---|---|---|---|---|---|---|---|
+| plain decoding | ~65 | ~65 | ~65 | ~65 | ~65 | ~65 | 65 |
+| copy drafting only (the previous default) | 65.0 | 96.3 | 64.1 | 67.7 | 70.5 | 64.4 | 71.6 |
+| copy + DFlash2 (default) | 86.8 | 119.9 | 75.0 | 92.2 | 85.7 | 75.8 | 88.3 |
+
+The mix is short-context and two of six are copy-heavy rewrites, so 88 is a short-request figure, not a long
+agent session's. **At depth** (a context of source files read as tool output, 4k-90k tokens, then a request for
+new code: the hardest case for drafting), two seeds each, 500 tokens:
+
+| tok/s | short | 4k | 12k | 30k | 90k |
+|---|---|---|---|---|---|
+| speculative decoding off | 67.0 | 65.1 | 62.7 | 58.2 | 46.3 |
+| default, before the check-attention fix | 76.1 | 64.8 | 69.0 | 56.9 | 45.8 |
+| default, final | 78.8 | 66.6 | 64.1 | 62.5 | 47.9 |
+
+Runs vary by ~5% (the sampled text differs): the 4k and 12k gains are within that. Acceptance falls with a
+file-heavy context (60-75% of drafted tokens kept, against ~78% on the six requests), and checks cost more.
+Prompt reading is the same with and without the drafter (it only takes the last 2,048 tokens of a prompt).
+
+**Prompt reading** (`bench-prefill`, chunks of 1024, two runs each, within 1%): 984 / 943 / 883 / 705 tok/s at
+4k / 16k / 32k / 90k, against 918 / - / 835 / 682 before alpha2beta's packed XMX B-tile staging (PR #7: the
+GEMM weight tiles staged in the XMX packed layout; logits identical on Q4_K_XL, MATCH on Q2_K_XL).
+
+**Acceptance study** (NumPy reference of SGLang's DFlash2 on recorded traces, greedy draft scored against the
+temperature-1 samples), tokens per check with 7 drafted, full precision / 4-bit drafter:
+
+| trace | DFlash2 | copy drafting (server settings) | copy first, else DFlash2 |
+|---|---|---|---|
+| new code | 2.92 / 2.89 | 1.03 | 2.91 / 2.89 |
+| file edit | 4.50 / 4.42 | 2.56 | 6.22 / 6.19 |
+| explanation + code | 3.17 / 3.13 | 1.04 | 3.15 / 3.10 |
+| all | 3.56 / 3.50 | 1.39 | 3.90 / 3.86 |
+
+Cut to 1 / 3 / 5 drafted tokens: 1.70 / 2.60 / 3.14 (4-bit). The published H200 figure (4.8 on HumanEval) is for
+the BF16 target; this one is a 2-bit quantization the drafter was not trained against.
+
+**Replay** (`tools/bench_spec`, the server's loop on fixed text, six traces, 11.9k tokens): plain 67.6, every
+draft checked (7) 63, policy 82.8, + draft reuse 83.5, + back-off 84.5 tok/s (~15-20% of drafts reused, every
+trace faster than plain). With the final cost averages 83.9 (25% unclamped averages had dropped it to 82.7).
+
+**Docker:** the container starts the server without run.sh, so it ran without speculative decoding; the server
+now reads ARCANGEL_SPEC / ARCANGEL_DFLASH2 from its environment and the installer's Docker route puts the drafter
+in the mounted model folder: 85-101 tok/s on a short coding request in the container (67 before).
+
+**Offload setup:** speculation stays off there; a batched CPU-expert prototype showed the CPU half is nearly
+compute-bound on a 6-core Zen 3 (a check of 8 = 5.8x a token): see [docs/offload_speculative.md](docs/offload_speculative.md).
 
 **Next:** int8 XMX for the LM head (~1.5 ms of the draft) and the check's dense layers; the check's experts and
 attention at depth (a check of 8 is still 4.2 steps at 80k); arbitration between copy matches and DFlash2

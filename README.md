@@ -5,8 +5,8 @@
 Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 140V integrated in Lunar Lake laptops. It serves an
 OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agents can use it directly.
 
-- **Fast.** On an Arc B580: ~88 tok/s on coding work and ~120 when editing code (speculative decoding; 65-67
-  without), still 48 tok/s with 90k tokens of context, and prompts read at 700-980 tok/s. That is two to three times
+- **Fast.** On an Arc B580: 85+ tok/s on coding tasks and ~120 when rewriting files, still 48 tok/s with 90k
+  tokens of context, and prompts read at 700-980 tok/s. That is two to three times
   llama.cpp's generation speed on the same card, three and a half times at 30k, and four times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB B580; the Pro cards' recipes go up to 1M (300k tested so far, on
   a B60).
@@ -102,29 +102,17 @@ them, please report how it went.
 
 ### Arc B580 (12 GB), full VRAM
 
-UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (speculative decoding with copy drafting and
-DFlash2). Measured 2026-11-28 through the server at temperature 1. llama.cpp (Vulkan, with its DSpark draft
-model) was run on the same card with the same model.
+UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-11-28
+through the server at temperature 1; llama.cpp (Vulkan, with its DSpark draft model) on the same card with the
+same model.
 
-**Coding work** (six requests, two seeds each: new code, edits, refactors, explanations):
-
-| | new code | edits | refactors | explanations | all six |
-|---|---|---|---|---|---|
-| plain decoding | 65 tok/s | 65 tok/s | 65 tok/s | 65 tok/s | 65 tok/s |
-| copy drafting only | 65 | 96 | 71 | 64 | 72 |
-| **ArcAngel default** | **87** | **120** | **86** | **76** | **88 tok/s** |
-| llama.cpp | 33-38 | | | | |
-
-**Generation at depth**: a coding agent's context of source files read as tool output, then a request for new
-code (the hardest case for drafting: little to copy). Two seeds each; runs vary by about 5%.
-
-| Context | speculative decoding off | **ArcAngel default** | llama.cpp |
-|---|---|---|---|
-| short | 67 tok/s | **79 tok/s** | 33-38 tok/s |
-| 4k | 65 | **67** | |
-| 12k | 63 | **64** | 17-21 (a real opencode session) |
-| 30k | 58 | **63** | ~18 |
-| 90k | 46 | **48** | does not fit |
+| Generation | ArcAngel | llama.cpp |
+|---|---|---|
+| coding requests, short context | **88 tok/s** (~120 when rewriting files) | 33-38 tok/s |
+| new code with 4k of context | **67** | |
+| at 12k | **64** | 17-21 (a real opencode session) |
+| at 30k | **63** | ~18 |
+| at 90k | **48** | does not fit |
 
 | Prompt reading | ArcAngel | llama.cpp |
 |---|---|---|
@@ -134,23 +122,21 @@ code (the hardest case for drafting: little to copy). Two seeds each; runs vary 
 | 90k | **705** (131 s) | does not fit |
 
 **Speculative decoding** (on by default in the full-VRAM setups) guesses several tokens ahead and checks them in
-one batch, so the output is the same as without it, only faster. Two drafters work together: copy drafting
-repeats text from the conversation (file rewrites, quoted code in edits), and the
-[DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a small trained drafter for Inkling 2
-Mini, guesses new text too. Checks are expensive on this card, so a DFlash2 draft is only checked as far as its
-own confidence says will pay; deep in a long context, where checks cost more, it gains less. DFlash2 takes
-0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. The
-DSpark draft model is also supported (opt-in), but slower than plain decoding on discrete cards (83 tok/s on
-edits, 42 on prose). Details: [PERF.md](PERF.md#dflash2-drafter-2026-11-28).
+one batch: the output is the same, only faster. Copy drafting repeats text from the conversation (file rewrites,
+quoted code in edits), and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a
+small drafter trained for Inkling 2 Mini, guesses new text; a draft is only checked as far as its own confidence
+says will pay, so the gain is largest on short contexts and edits, and smaller deep in a long one. DFlash2 takes
+0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. All
+measurements, with and without each part: [PERF.md](PERF.md#where-things-stand-2026-11-28-arc-b580).
 
 ### Arc B580, offload
 
 UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 
-| | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), for comparison |
+| | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), default, for comparison |
 |---|---|---|
-| Generation, short context | 44 tok/s | 67 tok/s (79 with speculative decoding) |
-| Generation at 30k | 41 tok/s | 58 tok/s (63) |
+| Generation, short context | 44 tok/s | 79 tok/s |
+| Generation at 30k | 41 tok/s | 63 tok/s |
 | Prompt reading, 4k / 16k | 609 / 590 tok/s | 984 / 943 tok/s |
 | Weights on the GPU / in RAM | 8.1 / 8.3 GiB | 8.5 / 0 GiB |
 
