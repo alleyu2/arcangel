@@ -1402,7 +1402,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
             a.out[0] = tgt_feats_ + (size_t) 3 * tap_cap_ * D;
             a.normw[0] = m_.output_norm.f32();
             P("b_out_tap", k_bmix(q_, a, n));
-            if (tap_cb_) tap_cb_(tgt_feats_, tap_cap_, n, p0);
+            if (tap_cb_) tap_cb_(tgt_feats_, tap_cap_, n, p0, pos0 + (int) tokens.size());
             if (c0 + n == tokens.size()) {
                 P("b_out_last", q_.memcpy(f_, tgt_feats_ + ((size_t) 3 * tap_cap_ + (size_t) (n - 1)) * D, D * sizeof(float)));
                 const W & o = m_.output;

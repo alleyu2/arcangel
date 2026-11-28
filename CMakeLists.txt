@@ -42,7 +42,7 @@ target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/cpu_experts.cpp)
+target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -78,6 +78,12 @@ target_link_libraries(test-verify PRIVATE inkcore)
 
 add_executable(test-dspark tests/test_dspark.cpp)
 target_link_libraries(test-dspark PRIVATE inkcore)
+
+add_executable(dump-taps tests/dump_taps.cpp)
+target_link_libraries(dump-taps PRIVATE inkcore)
+
+add_executable(bench-spec tools/bench_spec.cpp)
+target_link_libraries(bench-spec PRIVATE inkcore)
 
 add_executable(bench-decode tools/bench_decode.cpp)
 target_link_libraries(bench-decode PRIVATE inkcore)
