@@ -844,6 +844,8 @@ const char * type_name(uint32_t t) {
         default: return "?";
     }
 }
+}  // namespace
+
 // "label:FORMAT", interned so the profiler can keep the pointer
 const char * tlabel(const char * label, uint32_t t) {
     static std::vector<std::unique_ptr<std::string>> pool;
@@ -852,7 +854,6 @@ const char * tlabel(const char * label, uint32_t t) {
     pool.push_back(std::make_unique<std::string>(s));
     return pool.back()->c_str();
 }
-}  // namespace
 
 void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) {
     for (const MvGroup & g : plan) {

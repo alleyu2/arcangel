@@ -851,7 +851,7 @@ inline void wg_argmax(const sycl::nd_item<Dim> & it, float * sv, int32_t * si, f
 // batched-decode verify descriptors (Phase 1 speculative decoding, verify.cpp)
 
 constexpr int VFAST = 8;
-constexpr int V_MMAX = 4;
+constexpr int V_MMAX = 8;
 
 struct VMvJob {
     WRef w;
@@ -867,11 +867,14 @@ struct VMvJob {
     const float * xd = nullptr, * xsum = nullptr;
 };
 
+const char * tlabel(const char * label, uint32_t type);  // "label:FORMAT" for the profiler (fast.cpp)
+
 struct VMvGroup {
     uint32_t type = 0;
     VMvJob * jobs = nullptr;
     int n = 0;
     int rows = 0;
+    int row_mult = 1;  // the largest power of two (<= 8) every job's row count is a multiple of
     int nx = 0;
     const float * ux[3] = {};
     size_t uxs[3] = {};
