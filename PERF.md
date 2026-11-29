@@ -417,6 +417,14 @@ split-K over 16 sub-groups with the tile staged in local memory. At 8 tokens the
 memory floor for int8 weights (~50 us for ~20 MB), so XMX can win at most ~25% there; the check's cost is in the
 experts (47%: IQ2 decode, not the dot products), the other dense formats and the head (~28%).
 
+**Faster draft and check head (2026-11-29).** Replay (six traces) 86.0 -> 90.6 tok/s:
+- the draft, 6.0 -> 4.0 ms: the drafter's LM head with 4 rows a sub-group and coalesced row loads (2.27 -> 1.46 ms),
+  its matmuls with 2 rows a sub-group (1.55 -> 1.03 ms; 1 row 1.55, 4 rows 1.1), gate/up with 2 rows (0.59 -> 0.46
+  ms); replay 86.0 -> 88.5
+- the check's LM head with the same 4-rows layout (2.81 -> 1.79 ms a check of 8), and Q5_K dense weights on the
+  DP4A batch path instead of the float path: checks of 4 / 8 from 2.17 / 3.46 to 2.10 / 3.32 decode steps; replay
+  88.5 -> 90.6
+
 **Next:** int8 XMX for the LM head (~1.5 ms of the draft) and the check's dense layers; the check's experts and
 attention at depth (a check of 8 is still 4.2 steps at 80k); arbitration between copy matches and DFlash2
 on refactors (copy proposals of code being changed are kept less often); the Docker route (the drafter folder
