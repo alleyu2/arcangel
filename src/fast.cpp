@@ -1882,7 +1882,10 @@ void FastEngine::record() {
         }
         visit(vs[i]);
         if (run && (int) i + 1 == sch.prelude_end) P("prelude", q_.memcpy(prelude_, xa_, D * sizeof(float)));
-        if (run && graphs_.empty() && hook) hook("l_out-" + std::to_string(vs[i].slot), xa_, D);
+        if (run && graphs_.empty() && hook) {
+            hook("l_out-" + std::to_string(vs[i].slot), xa_, D);
+            hook("ffn_ids-" + std::to_string(i), (const float *) ids_, hp_.n_used);  // int32 expert ids (tests/route_stats)
+        }
     }
     // output: depth mix with the final blocks, norm, LM head with softcap
     const W & o = m_.output;

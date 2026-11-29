@@ -123,7 +123,7 @@ public:
     int swa_chunk = 64;  // measured best at 30k context (SWA attention 3.8 -> 1.7 ms vs 256)
     bool stage_tabs = false;  // measured: no gain on the B580 (the cache already serves the tables)
 
-    // Called after each visit with "l_out-<slot>" (only without the graph).
+    // Called after each visit with "l_out-<slot>" and "ffn_ids-<visit>" (the n_used int32 expert ids; only without the graph).
     std::function<void(const std::string & name, const float * dev, int64_t n)> hook;
 
 private:

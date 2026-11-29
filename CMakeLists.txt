@@ -81,6 +81,8 @@ target_link_libraries(test-dspark PRIVATE inkcore)
 
 add_executable(dump-taps tests/dump_taps.cpp)
 target_link_libraries(dump-taps PRIVATE inkcore)
+add_executable(route-stats tests/route_stats.cpp)
+target_link_libraries(route-stats PRIVATE inkcore)
 
 add_executable(bench-spec tools/bench_spec.cpp)
 target_link_libraries(bench-spec PRIVATE inkcore)
