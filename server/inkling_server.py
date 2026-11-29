@@ -806,12 +806,21 @@ def make_handler(server):
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
-            if self.path.rstrip("/") != "/v1/chat/completions":
+            path = self.path.rstrip("/")
+            if path not in ("/v1/chat/completions", "/tokenize", "/v1/tokenize"):
                 return self._json(404, {"error": {"message": "not found"}})
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             except json.JSONDecodeError as e:
                 return self._json(400, {"error": {"message": f"bad JSON: {e}"}})
+            if path != "/v1/chat/completions":
+                # plain text to token ids with the model's tokenizer (no chat template), for clients that count
+                # tokens themselves: {"prompt": text} or {"content": text} -> {"tokens": [...], "count": n}
+                text = body.get("prompt", body.get("content", ""))
+                if not isinstance(text, str):
+                    return self._json(400, {"error": {"message": "prompt must be a string"}})
+                ids = server.tok.encode(text, add_special_tokens=False).ids
+                return self._json(200, {"tokens": ids, "count": len(ids)})
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
