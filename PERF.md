@@ -5,17 +5,17 @@ oneAPI 2026.0, Unsloth UD-Q2_K_XL. Run-to-run noise is about ±10% on short runs
 >= 2k prompt tokens and repeat before trusting a difference. Correctness gate for every change:
 `test-forward MODEL ref/p1 prefill` (and `graph` for decode) must report MATCH with KL in the 0.001-0.002 range.
 
-## Where things stand (2026-11-28, Arc B580)
+## Where things stand (2026-11-29, Arc B580)
 
 Through the server, temperature 1, 96k context, 4-bit KV. "Default" is the full-VRAM setup as installed: copy
 drafting + the DFlash2 draft model (see [DFlash2 drafter](#dflash2-drafter-2026-11-28)).
 
 | | llama.cpp Vulkan + DSpark | full VRAM (Q2_K_XL), default | full VRAM, speculative decoding off | offload (Q4_K_XL) |
 |---|---|---|---|---|
-| six coding requests x 2 seeds | | 88 tok/s | 65 tok/s | |
-| generation, short context (new code) | 33-38 tok/s | 79 | 67 | 44 |
-| generation at 4k / 12k / 30k / 90k (new code) | ~18 at 30k | 67 / 64 / 63 / 48 | 65 / 63 / 58 / 46 | 41 at 30k |
-| file rewrites (copy-heavy edits) | | ~120 | 65 | |
+| six coding requests x 2 seeds | | 103 tok/s | 65 tok/s | |
+| generation, short context (new code) | 33-38 tok/s | 90 | 67 | 44 |
+| generation at 4k / 12k / 30k / 90k (new code) | ~18 at 30k | 75 / 74 / 71 / 52 | 65 / 63 / 58 / 46 | 41 at 30k |
+| file rewrites (copy-heavy edits) | | ~140 | 65 | |
 | prompt 4k / 16k / 32k / 90k | ~225 at 4k | 984 / 943 / 883 / 705 | (same) | 609 / 590 at 4k / 16k |
 | context | 32k (drafter) / 64k | 96k | 96k | 96k |
 
@@ -424,6 +424,47 @@ experts (47%: IQ2 decode, not the dot products), the other dense formats and the
 - the check's LM head with the same 4-rows layout (2.81 -> 1.79 ms a check of 8), and Q5_K dense weights on the
   DP4A batch path instead of the float path: checks of 4 / 8 from 2.17 / 3.46 to 2.10 / 3.32 decode steps; replay
   88.5 -> 90.6
+
+**Cheaper checks (2026-11-29).** First a ceiling test: the check's IQ2 / IQ1 expert unpacking replaced by a plain
+2-bit shift-and-mask of the same bytes (no codebook lookups; wrong values, timing only) took a check of 8 from 49.4
+to only 45.8 ms. The codebook decode is ~7% of a check, not the bulk, so a faster unpack (the GRIMOIRE-style
+rewrite) cannot pay for itself. Per part against a decode step (check of 8 at 2k):
+
+| | step | check of 8 | ratio | from the routing |
+|---|---|---|---|---|
+| expert gate-up | 3.29 ms | 14.2 | 4.3x | ~4.1x (8 tokens touch ~4.1x a step's experts) |
+| expert down | 2.08 | 10.9 | 5.2x | ~4.1x |
+| dense projections | 3.10 | 7.6 | 2.4x | ~1-1.3x (read once for 8 tokens) |
+| attention output | 1.04 | 2.2 | 2.1x | ~1-1.3x |
+
+Floor for a check of 8 with the step's per-expert efficiency: ~2.3 decode steps. A +40-50% target needs ~1.6,
+below what the routing allows on this card. Changes (all reloads of the 8 tokens' activations):
+- dense check matmuls (`k_mv_batch_q8r`) with 2 rows a sub-group (4: slower), IQ3_XXS on the int8 path (0.78 ->
+  0.25 ms): Q8_0 3.92 -> 2.82, Q6_K 1.87 -> 1.54, attention output 1.89 -> 1.49
+- expert gate-up and down with 4 rows a sub-group (2 / 2: 47.1 ms, 4 / 4: 44.7, 8 / 4: 46.0), the rows' blocks
+  decoded first and each token's activations loaded once for all of them, up to 8 tokens an expert tile (was 4:
+  a popular expert was unpacked twice): down 10.9 -> 8.1
+- the loop-control update (`k_vctl_up`) with a lane per (row, token) instead of 16 sub-group reductions a row:
+  0.76 -> 0.31 ms
+
+Checks of 2 / 4 / 8: 22.3 / 31.2 / 49.4 -> 21.6 / 28.5 / 41.2 ms (1.47 / 1.93 / 2.79 decode steps); at 80k
+48.3 / 82.8 -> 44.5 / 72.9 ms for 4 / 8. Replay (six traces): 90.6 -> 96.3 tok/s (86.0 at the start of the day,
++12%). Server, temperature 1, the same benchmarks as the final ones above (speculative decoding off unchanged:
+the decode step did not change):
+
+| tok/s | new code | edit | B-tree | TypeScript | refactor | explain | all |
+|---|---|---|---|---|---|---|---|
+| default, 2026-11-28 | 86.8 | 119.9 | 75.0 | 92.2 | 85.7 | 75.8 | 88.3 |
+| default, cheaper checks | 94.5 | 143.4 | 81.9 | 106.8 | 99.1 | 94.8 | 103.3 (+17%) |
+
+At depth (new code, two seeds, 500 tokens), short / 4k / 12k / 30k / 90k: 78.8 / 66.6 / 64.1 / 62.5 / 47.9 ->
+89.8 / 75.4 / 74.3 / 70.7 / 52.0. More than the replay's +12%: some is sampling (the text differs run to run),
+some is the policy checking more and longer drafts once checks are cheaper, which a fixed-text replay
+understates. Routing measured on the six traces (`tests/route_stats`, `bench/route_stats.py`): a check of 2 / 4
+/ 8 touches 12.8 / 19.9 / 30.1 distinct experts a visit (80 / 62 / 47% of separate steps'), half of them for one
+token; per expert a check costs about what a step does, so XMX for multi-token experts could save ~10% of the
+experts at most. Left alone: the mix kernels (a work-group per token and slot, latency-bound, ~0.3 ms each at most) and a
+two-stage draft head (slots 4-7 only when worth it: ~0.6 ms on some drafts, loses the draft reuse).
 
 **Next:** int8 XMX for the LM head (~1.5 ms of the draft) and the check's dense layers; the check's experts and
 attention at depth (a check of 8 is still 4.2 steps at 80k); arbitration between copy matches and DFlash2

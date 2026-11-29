@@ -5,9 +5,9 @@
 Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 140V integrated in Lunar Lake laptops. It serves an
 OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agents can use it directly.
 
-- **Fast.** On an Arc B580: 85+ tok/s on coding tasks and ~120 when rewriting files, still 48 tok/s with 90k
-  tokens of context, and prompts read at 700-980 tok/s. That is two to three times
-  llama.cpp's generation speed on the same card, three and a half times at 30k, and four times its prompt speed.
+- **Fast.** On an Arc B580: 100+ tok/s on coding tasks and ~140 when rewriting files, still 52 tok/s with 90k
+  tokens of context, and prompts read at 700-980 tok/s. That is about three times
+  llama.cpp's generation speed on the same card, four times at 30k, and four times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB B580; the Pro cards' recipes go up to 1M (300k tested so far, on
   a B60).
 - **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
@@ -102,17 +102,17 @@ them, please report how it went.
 
 ### Arc B580 (12 GB), full VRAM
 
-UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-11-28
+UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-11-29
 through the server at temperature 1; llama.cpp (Vulkan, with its DSpark draft model) on the same card with the
 same model.
 
 | Generation | ArcAngel | llama.cpp |
 |---|---|---|
-| coding requests, short context | **88 tok/s** (~120 when rewriting files) | 33-38 tok/s |
-| new code with 4k of context | **67** | |
-| at 12k | **64** | 17-21 (a real opencode session) |
-| at 30k | **63** | ~18 |
-| at 90k | **48** | does not fit |
+| coding requests, short context | **103 tok/s** (~140 when rewriting files) | 33-38 tok/s |
+| new code with 4k of context | **75** | |
+| at 12k | **74** | 17-21 (a real opencode session) |
+| at 30k | **71** | ~18 |
+| at 90k | **52** | does not fit |
 
 | Prompt reading | ArcAngel | llama.cpp |
 |---|---|---|
@@ -127,7 +127,7 @@ quoted code in edits), and the [DFlash2](https://huggingface.co/incoai/Inkling-2
 small drafter trained for Inkling 2 Mini, guesses new text; a draft is only checked as far as its own confidence
 says will pay, so the gain is largest on short contexts and edits, and smaller deep in a long one. DFlash2 takes
 0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. All
-measurements, with and without each part: [PERF.md](PERF.md#where-things-stand-2026-11-28-arc-b580).
+measurements, with and without each part: [PERF.md](PERF.md#where-things-stand-2026-11-29-arc-b580).
 
 ### Arc B580, offload
 
