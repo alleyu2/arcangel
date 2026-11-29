@@ -31,8 +31,10 @@ DFLASH2_REPO=incoai/Inkling-2-Mini-DFlash2
 DFLASH2_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
 DFLASH2_CONFIG_SHA=d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa
 DFLASH2_WEIGHTS_SHA=217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee
+# the published Docker image (the Docker route pulls it; --build-image builds this checkout instead)
+IMAGE=ghcr.io/itstxl/arcangel:latest
 
-route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
+route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 build_image=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
 dflash2=1
 
 usage() {
@@ -43,6 +45,7 @@ Options:
   --card ID          card profile (see --list-cards); default: detected
   --setup vram|offload  full-VRAM recipe (default) or the offload recipe (needs ~32 GB of system RAM)
   --docker           run the engine in a container (compose.yaml), nothing but Docker installed on the host
+  --build-image      Docker route: build the image from this checkout instead of pulling the published one
   --native           build and run natively (the default when Docker is not chosen)
   --model FILE       use a GGUF you already have instead of downloading
   --models-dir DIR   where to download models (default: $DATA/models)
@@ -65,6 +68,7 @@ while [ $# -gt 0 ]; do
     --card) card=$2; shift ;;
     --setup) setup=$2; shift ;;
     --docker) route=docker ;;
+    --build-image) build_image=1 ;;
     --native) route=native ;;
     --model) model=$2; shift ;;
     --models-dir) models_dir=$2; shift ;;
@@ -268,7 +272,11 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     echo "  drafter:   DFlash2 for speculative decoding (1.0 GB, 0.3 GB of VRAM) in $d2plan (--no-dflash2 skips it)"
   fi
   if [ "$route" = docker ]; then
-    echo "  build:     the arcangel image for $chip (docker compose build; the compiler stays in the build stage)"
+    if [ $build_image = 1 ]; then
+      echo "  image:     build the arcangel image for $chip from this checkout (docker compose build, a few minutes)"
+    else
+      echo "  image:     pull $IMAGE (built and signed from main by GitHub Actions); if that fails, build it here"
+    fi
   else
     echo "  packages:  install the compiler / GPU runtime if missing (your package manager, asks for your password)"
     echo "  build:     compile the engine for $chip (a few minutes)"
@@ -679,10 +687,25 @@ if [ -z "$offload" ]; then set_env ARCANGEL_SPEC copy; else unset_env ARCANGEL_S
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
 grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2)=' "$REPO/.env" | sed 's/^/    /'
 
-step "4/6 Image (docker compose build)"
-docker compose --project-directory "$REPO" build 2>&1 | grep -E '^ *(Image|#[0-9]+ ERROR|ERROR)|failed' || true
-docker image inspect arcangel >/dev/null 2>&1 || die "the image did not build (run: docker compose --project-directory $REPO build)"
-ok "image arcangel"
+step "4/6 Image"
+# The published image (.github/workflows/release-image.yml) is this Dockerfile built for every chip in cards.tsv;
+# compose.yaml runs whatever is tagged "arcangel", so a pulled image is tagged that way. Building here is the
+# fallback (offline, image not published or not public yet) and what --build-image asks for (a modified checkout).
+pulled=0
+if [ $build_image = 0 ]; then
+  echo "  pulling $IMAGE"
+  if docker pull -q "$IMAGE" >/dev/null 2>&1 && docker tag "$IMAGE" arcangel; then
+    pulled=1
+    ok "image arcangel ($IMAGE, $(docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null | sed 's/.*@//' | cut -c1-19))"
+  else
+    warn "could not pull $IMAGE: building the image here instead (a few minutes)"
+  fi
+fi
+if [ $pulled = 0 ]; then
+  docker compose --project-directory "$REPO" build 2>&1 | grep -E '^ *(Image|#[0-9]+ ERROR|ERROR)|failed' || true
+  docker image inspect arcangel >/dev/null 2>&1 || die "the image did not build (run: docker compose --project-directory $REPO build)"
+  ok "image arcangel (built here for $chip)"
+fi
 
 step "5/6 Service"
 mkdir -p "$CONF_DIR"
