@@ -262,6 +262,62 @@ void k_df_mv(sycl::queue & q, DfMat w, const int8_t * xq, const float * xd, cons
     });
 }
 
+// The same with RR rows per sub-group: a lane unpacks the RR rows' block once, then walks the tokens, loading each
+// token's activations once for all RR rows (the one-row kernel reloaded the 8 tokens' activations per 16 bytes of
+// weights: ~20x the weight traffic through the caches).
+template <int MM, bool Q4, int RR>
+void k_df_mvr(sycl::queue & q, DfMat w, const int8_t * xq, const float * xd, const float * xs, const int32_t * ntokp,
+              float * y, size_t ys) {
+    const int cols = w.cols, rows = w.rows, nblk = cols / 32;
+    const size_t vrb = Q4 ? (size_t) cols / 2 : (size_t) cols;
+    const size_t groups = ((size_t) rows + RPG * RR - 1) / (RPG * RR);
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int r0 = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]) * RR;
+        if (r0 >= rows) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const int ntok = ntokp ? *ntokp : MM;
+        float acc[RR][MM];
+        #pragma unroll
+        for (int r = 0; r < RR; ++r)
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) acc[r][m] = 0.0f;
+        for (int ib = lane; ib < nblk; ib += SG) {
+            int32_t wv[RR][8];
+            float d[RR];
+            #pragma unroll
+            for (int r = 0; r < RR; ++r) {
+                const int rr = sycl::min(r0 + r, rows - 1);
+                df_unpack<Q4>(w.p + (size_t) rr * vrb + (size_t) ib * (Q4 ? 16 : 32), wv[r]);
+                d[r] = q::f16(w.s + ((size_t) rr * nblk + ib) * 2);
+            }
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) {
+                const size_t bi = (size_t) m * nblk + ib;
+                const sycl::int4 * xv = (const sycl::int4 *) (xq + (size_t) m * cols + (size_t) ib * 32);
+                const sycl::int4 x0 = xv[0], x1 = xv[1];
+                const float sx = xd[bi], off = Q4 ? 8.0f * xs[bi] : 0.0f;
+                #pragma unroll
+                for (int r = 0; r < RR; ++r) {
+                    int32_t sacc = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) sacc = dp4a(wv[r][i], x0[i], sacc);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) sacc = dp4a(wv[r][4 + i], x1[i], sacc);
+                    acc[r][m] += d[r] * sx * ((float) sacc - off);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RR; ++r)
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) {
+                const float v = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                if (lane == 0 && m < ntok && r0 + r < rows) y[(size_t) m * ys + r0 + r] = v;
+            }
+    });
+}
+
 // act[tok][r] = silu(gate[r] . x) * (up[r] . x)
 template <int MM, bool Q4>
 void k_df_gu(sycl::queue & q, DfMat wg, DfMat wu, const int8_t * xq, const float * xd, const float * xs, float * act) {
@@ -312,49 +368,130 @@ void k_df_gu(sycl::queue & q, DfMat wg, DfMat wu, const int8_t * xq, const float
     });
 }
 
-// The target LM head (Q4_KR) for K draft rows, a lane per output row: the 16 lanes of a sub-group read the same
-// activation bytes at once (a broadcast), so the 7 activation rows are not re-read per row (2.73 -> 2.27 ms against
-// a lane per 64-value group; the same layout for the drafter's own matmuls is 5x slower: strided weight rows).
-// xsum: float sums of the activation blocks (the dmin term), as k_dspark_quant_lm writes them.
-template <int K>
-void k_df_head(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, const float * xsum, int rows, float * y) {
+// The target LM head (Q4_KR) for K draft rows: RR rows per sub-group, lanes over 64-value groups (coalesced 32-byte
+// loads within a row), so each activation block loaded serves RR rows. 4 rows: 1.46 ms for 7 rows (a lane per row:
+// 2.27; a lane per group, one row per sub-group: 2.73).
+template <int K, int RR>
+void k_df_head_rr(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, const float * xsum, int rows, float * y) {
     constexpr int nblk = D / 32, ngrp = nblk / 2;
-    q.parallel_for(sycl::nd_range<1>(((size_t) rows + WG - 1) / WG * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-        const int r = (int) it.get_global_id(0);
-        const bool live = r < rows;
-        const size_t rr = live ? (size_t) r : 0;
-        const uint8_t * rp = w.p + rr * w.rb;
-        const uint8_t * ra = w.a + rr * w.arb;
-        const uint8_t * ra2 = w.a2 + rr * w.arb2;
-        float acc[K];
+    const size_t groups = ((size_t) rows + RPG * RR - 1) / (RPG * RR);
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int r0 = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]) * RR;
+        if (r0 >= rows) return;
+        const int lane = (int) sg.get_local_id()[0];
+        float acc[RR][K];
         #pragma unroll
-        for (int m = 0; m < K; ++m) acc[m] = 0.0f;
-        for (int g = 0; g < ngrp; ++g) {
-            const sycl::uint4 a4 = *(const sycl::uint4 *) (rp + (size_t) g * 32), b4 = *(const sycl::uint4 *) (rp + (size_t) g * 32 + 16);
-            int32_t lo[8], hi[8];
+        for (int r = 0; r < RR; ++r)
             #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                lo[k] = (int32_t) (a4[k] & 0x0F0F0F0Fu);
-                lo[4 + k] = (int32_t) (b4[k] & 0x0F0F0F0Fu);
-                hi[k] = (int32_t) ((a4[k] >> 4) & 0x0F0F0F0Fu);
-                hi[4 + k] = (int32_t) ((b4[k] >> 4) & 0x0F0F0F0Fu);
-            }
+            for (int m = 0; m < K; ++m) acc[r][m] = 0.0f;
+        for (int g = lane; g < ngrp; g += SG) {
             const int ib0 = 2 * g, ib1 = 2 * g + 1;
-            const uint16_t dd = q::rd16(ra2 + (ib0 / 8) * 4), dm = q::rd16(ra2 + (ib0 / 8) * 4 + 2);
-            const float fd = q::f16((const uint8_t *) &dd), fm = q::f16((const uint8_t *) &dm);
-            const float s0 = fd * (float) ra[2 * ib0], m0 = -fm * (float) ra[2 * ib0 + 1];
-            const float s1 = fd * (float) ra[2 * ib1], m1 = -fm * (float) ra[2 * ib1 + 1];
+            int32_t lo[RR][8], hi[RR][8];
+            float s0[RR], m0[RR], s1[RR], m1[RR];
+            #pragma unroll
+            for (int r = 0; r < RR; ++r) {
+                const size_t rr = (size_t) sycl::min(r0 + r, rows - 1);
+                const uint8_t * rp = w.p + rr * w.rb + (size_t) g * 32;
+                const sycl::uint4 a4 = *(const sycl::uint4 *) rp, b4 = *(const sycl::uint4 *) (rp + 16);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    lo[r][k] = (int32_t) (a4[k] & 0x0F0F0F0Fu);
+                    lo[r][4 + k] = (int32_t) (b4[k] & 0x0F0F0F0Fu);
+                    hi[r][k] = (int32_t) ((a4[k] >> 4) & 0x0F0F0F0Fu);
+                    hi[r][4 + k] = (int32_t) ((b4[k] >> 4) & 0x0F0F0F0Fu);
+                }
+                const uint8_t * ra = w.a + rr * w.arb, * ra2 = w.a2 + rr * w.arb2;
+                const uint16_t dd = q::rd16(ra2 + (ib0 / 8) * 4), dm = q::rd16(ra2 + (ib0 / 8) * 4 + 2);
+                const float fd = q::f16((const uint8_t *) &dd), fm = q::f16((const uint8_t *) &dm);
+                s0[r] = fd * (float) ra[2 * ib0];
+                m0[r] = -fm * (float) ra[2 * ib0 + 1];
+                s1[r] = fd * (float) ra[2 * ib1];
+                m1[r] = -fm * (float) ra[2 * ib1 + 1];
+            }
             #pragma unroll
             for (int m = 0; m < K; ++m) {
                 const int b0 = m * nblk + ib0;
-                const float v0 = (float) df_dot8(lo, xq + (size_t) m * D + (size_t) ib0 * 32);
-                const float v1 = (float) df_dot8(hi, xq + (size_t) m * D + (size_t) ib1 * 32);
-                acc[m] += s0 * xd[b0] * v0 + m0 * xsum[b0] + s1 * xd[b0 + 1] * v1 + m1 * xsum[b0 + 1];
+                const int8_t * xp = xq + (size_t) m * D;
+                const float xd0 = xd[b0], xd1 = xd[b0 + 1], xs0 = xsum[b0], xs1 = xsum[b0 + 1];
+                #pragma unroll
+                for (int r = 0; r < RR; ++r) {
+                    const float v0 = (float) df_dot8(lo[r], xp + (size_t) ib0 * 32);
+                    const float v1 = (float) df_dot8(hi[r], xp + (size_t) ib1 * 32);
+                    acc[r][m] += s0[r] * xd0 * v0 + m0[r] * xs0 + s1[r] * xd1 * v1 + m1[r] * xs1;
+                }
             }
         }
-        if (live)
+        #pragma unroll
+        for (int r = 0; r < RR; ++r)
             #pragma unroll
-            for (int m = 0; m < K; ++m) y[(size_t) m * rows + r] = acc[m];
+            for (int m = 0; m < K; ++m) {
+                const float v = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                if (lane == 0 && r0 + r < rows) y[(size_t) m * rows + r0 + r] = v;
+            }
+    });
+}
+
+// gate/up with RR output rows per sub-group (2 RR weight rows): each activation block loaded serves them all
+// (2 rows: 0.46 ms a draft, one row: 0.59)
+template <int MM, bool Q4, int RR>
+void k_df_gur(sycl::queue & q, DfMat wg, DfMat wu, const int8_t * xq, const float * xd, const float * xs, float * act) {
+    const int cols = wg.cols, rows = wg.rows, nblk = cols / 32;
+    const size_t vrb = Q4 ? (size_t) cols / 2 : (size_t) cols;
+    const size_t groups = ((size_t) rows + RPG * RR - 1) / (RPG * RR);
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int r0 = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]) * RR;
+        if (r0 >= rows) return;
+        const int lane = (int) sg.get_local_id()[0];
+        float ag[RR][MM], au[RR][MM];
+        #pragma unroll
+        for (int r = 0; r < RR; ++r)
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) ag[r][m] = au[r][m] = 0.0f;
+        for (int ib = lane; ib < nblk; ib += SG) {
+            int32_t g8[RR][8], u8[RR][8];
+            float dg[RR], du[RR];
+            #pragma unroll
+            for (int r = 0; r < RR; ++r) {
+                const size_t rr = (size_t) sycl::min(r0 + r, rows - 1);
+                df_unpack<Q4>(wg.p + rr * vrb + (size_t) ib * (Q4 ? 16 : 32), g8[r]);
+                df_unpack<Q4>(wu.p + rr * vrb + (size_t) ib * (Q4 ? 16 : 32), u8[r]);
+                dg[r] = q::f16(wg.s + (rr * nblk + ib) * 2);
+                du[r] = q::f16(wu.s + (rr * nblk + ib) * 2);
+            }
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) {
+                const size_t bi = (size_t) m * nblk + ib;
+                const sycl::int4 * xv = (const sycl::int4 *) (xq + (size_t) m * cols + (size_t) ib * 32);
+                const sycl::int4 x0 = xv[0], x1 = xv[1];
+                const float sx = xd[bi], off = Q4 ? 8.0f * xs[bi] : 0.0f;
+                #pragma unroll
+                for (int r = 0; r < RR; ++r) {
+                    int32_t sg_ = 0, su = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        sg_ = dp4a(g8[r][i], x0[i], sg_);
+                        su = dp4a(u8[r][i], x0[i], su);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        sg_ = dp4a(g8[r][4 + i], x1[i], sg_);
+                        su = dp4a(u8[r][4 + i], x1[i], su);
+                    }
+                    ag[r][m] += dg[r] * sx * ((float) sg_ - off);
+                    au[r][m] += du[r] * sx * ((float) su - off);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RR; ++r)
+            #pragma unroll
+            for (int m = 0; m < MM; ++m) {
+                const float vg = sycl::reduce_over_group(sg, ag[r][m], sycl::plus<float>());
+                const float vu = sycl::reduce_over_group(sg, au[r][m], sycl::plus<float>());
+                if (lane == 0 && r0 + r < rows) act[(size_t) m * rows + r0 + r] = siluf(vg) * vu;
+            }
     });
 }
 
@@ -786,6 +923,10 @@ size_t Dflash2Engine::ring_bytes() const {
 
 void Dflash2Engine::mv(const DfMat & w, const int8_t * xq, const float * xd, const float * xs, float * y, size_t ys, int ntok_max,
                        const int32_t * ntokp) {
+    if (w.q4 && ntok_max > 1) {  // 2 rows a sub-group: measured best (1: 1.55, 2: 1.03, 4: 1.1 ms a draft)
+        k_df_mvr<8, true, 2>(q_, w, xq, xd, xs, ntokp, y, ys);
+        return;
+    }
     if (w.q4) {
         if (ntok_max == 1) k_df_mv<1, true>(q_, w, xq, xd, xs, ntokp, y, ys);
         else k_df_mv<8, true>(q_, w, xq, xd, xs, ntokp, y, ys);
@@ -852,7 +993,7 @@ void Dflash2Engine::record_draft(int K) {
         mv(L.mlp_cf, xq_, xd_, xs_, cf_, cfw, M, nullptr);
         k_df_conv(q_, h_, cf_, L.mlp_base, 0, taps, groups, hp_.conv_group, t_);
         k_df_quant(q_, t_, D, D, M, nullptr, xq_, xd_, xs_);
-        if (q4) k_df_gu<M, true>(q_, L.gate, L.up, xq_, xd_, xs_, act_);
+        if (q4) k_df_gur<M, true, 2>(q_, L.gate, L.up, xq_, xd_, xs_, act_);
         else k_df_gu<M, false>(q_, L.gate, L.up, xq_, xd_, xs_, act_);
         k_df_quant(q_, act_, hp_.n_ff, hp_.n_ff, M, nullptr, xq_, xd_, xs_);
         mv(L.down, xq_, xd_, xs_, h_, D, M, nullptr);
@@ -866,7 +1007,7 @@ void Dflash2Engine::record_draft(int K) {
     k_dspark_quant_lm(q_, hfin_, K, dk, xq_, xd_, lsum_);
     auto head = [&](auto kc) {
         constexpr int KK = decltype(kc)::value;
-        if (o.ktype == q::Q4_KR) k_df_head<KK>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
+        if (o.ktype == q::Q4_KR) k_df_head_rr<KK, 4>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
         else
             dispatch_type(o.ktype, [&](auto tag) {
                 constexpr uint32_t T = decltype(tag)::value;
