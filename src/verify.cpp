@@ -1197,12 +1197,17 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
     constexpr int NSG = AWG / SG;
     static_assert(NSG <= SG, "k_vattn_r softmax reduction expects NSG <= SG");
     // striped P . V geometry: RG row groups of RPR rows (<= 6 in registers), NS = NSG / RG key stripes
+    constexpr int SPU = NSG / VB;            // per-token P . V (sliding-window chunks): sub-groups per token
+    constexpr int DPL = HD / (SG * SPU);     // dims per lane
+    static_assert(SPU >= 1 && (SG * SPU * DPL == HD), "k_vattn_r geometry mismatch");
     constexpr int RG0 = (R + 5) / 6, RG = RG0 <= 1 ? 1 : RG0 <= 2 ? 2 : RG0 <= 4 ? 4 : RG0 <= 8 ? 8 : 16;
     constexpr int RPR = (R + RG - 1) / RG, NS = NSG / RG;
     static_assert(NS >= 1 && HD == SG * 8, "striped P.V: 8 dims per lane");
     const float scale = 1.0f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> spv((size_t) R * HD, cgh);  // striped P . V: the stripes' sums
+        // striped P . V's sums: only the full-attention kernel uses them (local memory limits how many work-groups
+        // share a core: allocating them for the sliding-window kernel too took it from 3.8 to 6.2 ms a check of 8)
+        sycl::local_accessor<float, 1> spv(AWG == 256 ? (size_t) R * HD : 1, cgh);
         sycl::local_accessor<int32_t, 1> sq8((size_t) R * (HD / 4), cgh);
         sycl::local_accessor<float, 1> sqd((size_t) R * (HD / 32), cgh), sqs((size_t) R * (HD / 32), cgh);
         sycl::local_accessor<float, 1> sr((size_t) R * 16, cgh);
@@ -1331,11 +1336,12 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
                 }
             }
             sycl::group_barrier(grp);
-            {
-                // P . V: sub-group (row group rg, key stripe s) walks keys s, s + NS, ...; its 16 lanes cover the 128 dims
-                // of a key's value (8 each: one coalesced row per load, read once for all of the group's query rows);
-                // up to RPR rows accumulate in registers, the stripes are summed once in local memory. (A sub-group
-                // per token with 1-4 dims per lane, the earlier layout, cost a check up to 1.4x more at depth.)
+            if constexpr (AWG == 256) {
+                // full attention (long chunks): sub-group (row group rg, key stripe s) walks keys s, s + NS, ...; its 16
+                // lanes cover the 128 dims of a key's value (8 each: one coalesced row per load, read once for all of
+                // the group's query rows); up to RPR rows in registers, the stripes summed once in local memory. A
+                // check of 1-4 tokens at 80k costs up to 1.4x less than with the per-token layout below; for the
+                // sliding-window layers' 64-key chunks the per-token layout is faster (6.2 vs 3.9 ms a check of 8).
                 const auto sgv = it.get_sub_group();
                 const int sgid = (int) sgv.get_group_id()[0], lane = (int) sgv.get_local_id()[0];
                 const int rg = sgid / NS, st = sgid % NS, r0 = rg * RPR, d0 = lane * 8;
@@ -1387,6 +1393,61 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
                         for (int q2 = 0; q2 < NSG; ++q2) ls += sred[(R + r) * NSG + q2];
                         out[0] = sm[r];
                         out[1] = ls;
+                    }
+                }
+            } else {
+                const auto sgv = it.get_sub_group();
+                const int sgid = (int) sgv.get_group_id()[0], lane = (int) sgv.get_local_id()[0];
+                const int u = sgid / SPU, d_sg = sgid % SPU, d_base = (d_sg * SG + lane) * DPL;
+                if (u < ntok) {
+                    const int p = pos0 + u;
+                    const int nk = sycl::clamp(sycl::min(ch, p - k0 + 1), 0, ch);
+                    float acc[RATIO][DPL]{};
+                    for (int jj = 0; jj < nk; ++jj) {
+                        const int kk = k0 + jj;
+                        const int idx = ring ? kk % ring : kk;
+                        const size_t vi = ((size_t) kvh * kvlen + idx) * HD + d_base;
+                        float vvals[DPL];
+                        if constexpr (DPL == 1) {
+                            if (kv4) {
+                                const uint8_t by = ((const uint8_t *) a.vc)[vi / 2];
+                                vvals[0] = (float) ((int) ((d_base & 1) ? (by >> 4) : (by & 15)) - 8);
+                            } else {
+                                vvals[0] = (float) a.vc[vi];
+                            }
+                        } else if constexpr (DPL == 2) {
+                            if (kv4) {
+                                const uint8_t by = ((const uint8_t *) a.vc)[vi / 2];
+                                vvals[0] = (float) ((int) (by & 15) - 8);
+                                vvals[1] = (float) ((int) (by >> 4) - 8);
+                            } else {
+                                const sycl::vec<int8_t, 2> v2 = *(const sycl::vec<int8_t, 2> *) (a.vc + vi);
+                                vvals[0] = (float) v2[0];
+                                vvals[1] = (float) v2[1];
+                            }
+                        } else {
+                            kv_get<DPL>(a.vc, kv4, vi, vvals);
+                        }
+                        const float vd = (float) a.vsc[vi / 32];
+                        #pragma unroll
+                        for (int j = 0; j < RATIO; ++j) {
+                            const float wj = (float) sp[(u * RATIO + j) * ch + jj] * vd;
+                            #pragma unroll
+                            for (int e = 0; e < DPL; ++e) acc[j][e] += wj * vvals[e];
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < RATIO; ++j) {
+                        const float ls = d_sg == 0
+                            ? sycl::reduce_over_group(sgv, lane < NSG ? sred[(R + u * RATIO + j) * NSG + lane] : 0.0f, sycl::plus<float>())
+                            : 0.0f;
+                        float * out = a.part + ((size_t) (u * nh + h0 + j) * pstride + c) * (HD + 2);
+                        #pragma unroll
+                        for (int e = 0; e < DPL; ++e) out[2 + d_base + e] = acc[j][e];
+                        if (d_sg == 0 && lane == 0) {
+                            out[0] = sm[u * RATIO + j];
+                            out[1] = ls;
+                        }
                     }
                 }
             }

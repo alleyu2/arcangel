@@ -403,6 +403,20 @@ in the mounted model folder: 85-101 tok/s on a short coding request in the conta
 **Offload setup:** speculation stays off there; a batched CPU-expert prototype showed the CPU half is nearly
 compute-bound on a 6-core Zen 3 (a check of 8 = 5.8x a token): see [docs/offload_speculative.md](docs/offload_speculative.md).
 
+**The check's attention, part 2 (2026-11-29).** Local memory sets how many attention work-groups share a core: the
+striped P.V's sums allocated for the sliding-window kernel too (where the per-token layout is used) took its check
+of 8 from 3.8 to 6.2 ms; now only the full-attention kernel has them, and the sliding-window kernel keeps the
+per-token P.V. Checks of 1 / 4 / 8 at 80k: 28.1 / 48.3 / 82.8 ms (per-token layout everywhere: 38.9 / 57.6 / 98.0).
+Staging the relative-bias rows of a chunk in local memory (as the prompt attention does) was slower for the same
+reason (+2.7 ms a check of 8).
+
+**Rejected: int8 XMX for the check's Q8_0R matmuls.** The weight rows as XMX's A operand (8 x 32 int8 straight
+from the value plane), the 8 tokens as B (padded to 16, packed once per input), a dpas per 32-block plus the
+per-row / per-token block scales: correct (same KL), but 138 us a call against 33-67 for DP4A, latency-bound even
+split-K over 16 sub-groups with the tile staged in local memory. At 8 tokens the DP4A kernel is already near the
+memory floor for int8 weights (~50 us for ~20 MB), so XMX can win at most ~25% there; the check's cost is in the
+experts (47%: IQ2 decode, not the dot products), the other dense formats and the head (~28%).
+
 **Next:** int8 XMX for the LM head (~1.5 ms of the draft) and the check's dense layers; the check's experts and
 attention at depth (a check of 8 is still 4.2 steps at 80k); arbitration between copy matches and DFlash2
 on refactors (copy proposals of code being changed are kept less often); the Docker route (the drafter folder
