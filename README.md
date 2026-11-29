@@ -65,6 +65,20 @@ kept unless you add `--models`).
 
 </details>
 
+### On Omarchy
+
+[omarchy-arcangel](https://github.com/itstxl/omarchy-arcangel) is a bar widget for ArcAngel. Add it with:
+
+```
+omarchy plugin add https://github.com/itstxl/omarchy-arcangel --enable
+```
+
+Then open ArcAngel in the bar and click **Set up**. The panel runs this installer in a terminal; it clones
+ArcAngel first when there is no checkout yet. It shows your card's setups (full VRAM and offload) and lets you
+switch between them. It also has Start, Stop and Start at login for the service, and shows speed, context and
+card memory. One click opens a coding agent on the model (OpenCode, pi, omp, Crush or Hermes) in a folder you
+pick.
+
 ## Supported GPUs
 
 Every card has two recipes ([cards.tsv](cards.tsv)), and the installer asks which one you want:
@@ -203,7 +217,8 @@ journalctl --user -u arcangel -f       # logs
 ```
 
 The API is at `http://127.0.0.1:8082/v1` with the model name `inkling-2-mini`. It has no authentication, so it
-listens on localhost only.
+listens on localhost only. `GET /stats` gives running totals: requests, tokens, tok/s, the last answer's
+timings and how much of the context is in use.
 
 ### Settings
 
