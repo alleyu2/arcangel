@@ -418,14 +418,14 @@ sycl::event k_mv_batch_q8(sycl::queue & q, const VMvJob * jobs, int njobs, int t
                         acc[t] += d * b.xd[(size_t) t * nblk + ib] * (sc0 * (float) is0 + sc1 * (float) is1);
                     }
                 }
-            } else if constexpr (T == q::Q4_KR) {
+            } else if constexpr (T == q::Q4_KR || T == q::Q5_KR) {
                 for (int ib = lane; ib < nblk; ib += SG) {
-                    const DecodedU32 u = decode_unit_q8<q::Q4_KR>(rr, ib, tb);
+                    const DecodedU32 u = decode_unit_q8<T>(rr, ib, tb);
                     #pragma unroll
                     for (int t = 0; t < VB; ++t) {
                         const int blk = t * nblk + ib;
                         const sycl::int4 * xv = (const sycl::int4 *) (b.xq + (size_t) t * b.cols + 32 * ib);
-                        acc[t] += dot_decoded_q8<q::Q4_KR>(u, xv[0], xv[1], b.xd[blk], b.xsum[blk]);
+                        acc[t] += dot_decoded_q8<T>(u, xv[0], xv[1], b.xd[blk], b.xsum[blk]);
                     }
                 }
             }
@@ -433,6 +433,87 @@ sycl::event k_mv_batch_q8(sycl::queue & q, const VMvJob * jobs, int njobs, int t
                 const float v = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
                 if (lane == t) b.y[(size_t) t * b.ys + r] = b.cap > 0.0f ? b.cap * sycl::tanh(v / b.cap) : v;
             }
+        });
+    });
+}
+
+// The LM head of a check (Q4_KR, one job of ~200k rows): RR rows a sub-group with lanes over 64-value groups, so the
+// rows are read coalesced and each block of the VB tokens' activations serves RR rows (the one-row kernel reloaded
+// them per row: activation traffic ~VB x the weights'). Same layout as the DFlash2 draft's head.
+template <int VB, int RR>
+sycl::event k_head_q4k_rr(sycl::queue & q, const VMvJob * job, const int8_t * xq, const float * xd, const float * xsum) {
+    constexpr int nblk = D / 32, ngrp = nblk / 2;
+    return q.submit([&](sycl::handler & cgh) {
+        const size_t rows_max = 1 << 20;  // the grid is sized from the job on the device: see the early return
+        (void) rows_max;
+        cgh.parallel_for(sycl::nd_range<1>(((size_t) 262144 + RPG * RR - 1) / (RPG * RR) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const VMvJob & b = job[0];
+            const int rows = b.rows;
+            const auto sg = it.get_sub_group();
+            const int r0 = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]) * RR;
+            if (r0 >= rows) return;
+            const int lane = (int) sg.get_local_id()[0];
+            const WRef w = b.w;
+            float acc[RR][VB];
+            #pragma unroll
+            for (int r = 0; r < RR; ++r)
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) acc[r][m] = 0.0f;
+            for (int g = lane; g < ngrp; g += SG) {
+                const int ib0 = 2 * g, ib1 = 2 * g + 1;
+                int32_t lo[RR][8], hi[RR][8];
+                float s0[RR], m0[RR], s1[RR], m1[RR];
+                #pragma unroll
+                for (int r = 0; r < RR; ++r) {
+                    const size_t rr = (size_t) sycl::min(r0 + r, rows - 1);
+                    const uint8_t * rp = w.p + rr * w.rb + (size_t) g * 32;
+                    const sycl::uint4 a4 = *(const sycl::uint4 *) rp, b4 = *(const sycl::uint4 *) (rp + 16);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        lo[r][k] = (int32_t) (a4[k] & 0x0F0F0F0Fu);
+                        lo[r][4 + k] = (int32_t) (b4[k] & 0x0F0F0F0Fu);
+                        hi[r][k] = (int32_t) ((a4[k] >> 4) & 0x0F0F0F0Fu);
+                        hi[r][4 + k] = (int32_t) ((b4[k] >> 4) & 0x0F0F0F0Fu);
+                    }
+                    const uint8_t * ra = w.a + rr * w.arb, * ra2 = w.a2 + rr * w.arb2;
+                    const uint16_t dd = q::rd16(ra2 + (ib0 / 8) * 4), dm = q::rd16(ra2 + (ib0 / 8) * 4 + 2);
+                    const float fd = q::f16((const uint8_t *) &dd), fm = q::f16((const uint8_t *) &dm);
+                    s0[r] = fd * (float) ra[2 * ib0];
+                    m0[r] = -fm * (float) ra[2 * ib0 + 1];
+                    s1[r] = fd * (float) ra[2 * ib1];
+                    m1[r] = -fm * (float) ra[2 * ib1 + 1];
+                }
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) {
+                    const int b0 = m * nblk + ib0;
+                    const int8_t * xp = xq + (size_t) m * D;
+                    const sycl::int4 * x0v = (const sycl::int4 *) (xp + (size_t) ib0 * 32), * x1v = (const sycl::int4 *) (xp + (size_t) ib1 * 32);
+                    const sycl::int4 xa = x0v[0], xb = x0v[1], xc = x1v[0], xe = x1v[1];
+                    const float xd0 = xd[b0], xd1 = xd[b0 + 1], xs0 = xsum[b0], xs1 = xsum[b0 + 1];
+                    #pragma unroll
+                    for (int r = 0; r < RR; ++r) {
+                        int32_t v0 = 0, v1 = 0;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            v0 = dp4a(lo[r][i], xa[i], v0);
+                            v1 = dp4a(hi[r][i], xc[i], v1);
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            v0 = dp4a(lo[r][4 + i], xb[i], v0);
+                            v1 = dp4a(hi[r][4 + i], xe[i], v1);
+                        }
+                        acc[r][m] += s0[r] * xd0 * (float) v0 + m0[r] * xs0 + s1[r] * xd1 * (float) v1 + m1[r] * xs1;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < RR; ++r)
+                #pragma unroll
+                for (int m = 0; m < VB; ++m) {
+                    const float v = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                    if (lane == 0 && r0 + r < rows) b.y[(size_t) m * b.ys + r0 + r] = b.cap > 0.0f ? b.cap * sycl::tanh(v / b.cap) : v;
+                }
         });
     });
 }
@@ -1659,7 +1740,7 @@ std::vector<VMvGroup> FastEngine::plan_vmv(const std::vector<VMvJob> & js) {
         int rows = 0;
         VMvGroup gr;
         gr.type = t;
-        bool q8_ok = (t == q::Q8_0R || t == q::Q6_KR || t == q::Q4_KR);
+        bool q8_ok = (t == q::Q8_0R || t == q::Q6_KR || t == q::Q4_KR || t == q::Q5_KR);
         for (VMvJob j : js) {
             if (j.type != t) continue;
             j.row0 = rows;
@@ -1721,7 +1802,13 @@ void FastEngine::run_vmv(const char * label, const std::vector<VMvGroup> & plan)
         }
         dispatch_type(g.type, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
-            if constexpr (T == q::Q8_0R || T == q::Q6_KR || T == q::Q4_KR) {
+            if constexpr (T == q::Q4_KR) {  // the LM head (200k rows): 4 rows a sub-group, coalesced rows
+                if (q8_on && g.nx == 1 && g.n == 1 && g.rows >= 65536 && g.ucols[0] == D) {
+                    P(label, (k_head_q4k_rr<VB, 4>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
+                    return;
+                }
+            }
+            if constexpr (T == q::Q8_0R || T == q::Q6_KR || T == q::Q4_KR || T == q::Q5_KR) {
                 if (q8_on && g.nx > 0) {
                     P(label, stage_tabs ? k_mv_batch_q8<T, VB, true>(q_, g.jobs, g.n, g.rows)
                                         : k_mv_batch_q8<T, VB, false>(q_, g.jobs, g.n, g.rows));
