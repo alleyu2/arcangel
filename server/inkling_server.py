@@ -591,6 +591,9 @@ class Server:
         }
         self.lock = threading.Lock()
         self.rng = np.random.default_rng()
+        # running totals for GET /stats (the Omarchy panel's speed line); written only under self.lock
+        self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                      "gen_s": 0.0, "last": None, "last_at": None}
 
     def render(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
@@ -755,6 +758,13 @@ class Server:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
         print(f"request: prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
               f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
+        st = self.stats
+        st["requests"] += 1
+        st["prompt_tokens"] += len(toks)
+        st["completion_tokens"] += n_gen
+        st["gen_s"] += t2 - t1
+        st["last"] = dict(timing, finish=finish)
+        st["last_at"] = int(t2)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
@@ -786,6 +796,13 @@ def make_handler(server):
                 return self._json(200, {"status": "ok"})
             if self.path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
+            if self.path.rstrip("/") == "/stats":
+                st = dict(server.stats)
+                st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
+                st["gen_s"] = round(st["gen_s"], 3)
+                st.update(busy=server.lock.locked(), n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
+                          kv_bits=server.args.kv_bits, name=server.args.name)
+                return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
