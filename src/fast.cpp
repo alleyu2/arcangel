@@ -1050,8 +1050,11 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         if (const char * e = getenv("ARCANGEL_EXPERT_CACHE_MB")) {
             budget = (size_t) atoll(e) << 20;
         } else {
+            // INK_RESERVE_MB: what the server keeps free for the drafter it loads next (speculative decoding)
+            const char * rv = getenv("INK_RESERVE_MB");
+            const uint64_t reserve = (768ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
             const DeviceInfo di = describe(q_.get_device());
-            budget = di.free_bytes > (768ull << 20) ? di.free_bytes - (768ull << 20) : 0;
+            budget = di.free_bytes > reserve ? di.free_bytes - reserve : 0;
         }
         cache_slots_ = per_slot ? (int) std::min<size_t>(h.n_expert, budget / per_slot) : 0;
         ecache_.resize(h.n_layer);
@@ -1169,6 +1172,25 @@ void FastEngine::refresh_cache() {
         for (double & v : c.count) v *= 0.7;  // decay: follow the workload
     }
     q_.memcpy(cmap_, cmap.data(), cmap.size() * sizeof(int32_t)).wait();
+    fill_cslot_scales();
+}
+
+// the gate-up / down scale of the expert in each cache slot (the verify kernels index scales by slot)
+void FastEngine::fill_cslot_scales() {
+    if (!cslot_gs_ || cache_slots_ <= 0) return;
+    const Hparams & h = hp_;
+    std::vector<float> gs((size_t) h.n_layer * cache_slots_, 1.0f), ds = gs;
+    for (int ip = 0; ip < h.n_layer; ++ip) {
+        if (!cpu_layer_[ip]) continue;
+        for (int sl = 0; sl < cache_slots_; ++sl) {
+            const int e = ecache_[ip].slot_e[sl];
+            if (e < 0) continue;
+            if (!cpu_gs_[ip].empty()) gs[(size_t) ip * cache_slots_ + sl] = cpu_gs_[ip][e];
+            if (!cpu_ds_[ip].empty()) ds[(size_t) ip * cache_slots_ + sl] = cpu_ds_[ip][e];
+        }
+    }
+    q_.memcpy(cslot_gs_, gs.data(), gs.size() * sizeof(float));
+    q_.memcpy(cslot_ds_, ds.data(), ds.size() * sizeof(float)).wait();
 }
 
 void FastEngine::cpu_experts(int ip) {

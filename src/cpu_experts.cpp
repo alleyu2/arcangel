@@ -130,48 +130,100 @@ void mdot_q8_scalar(const W & w, size_t row, int cols, int m, const int8_t * con
     for (int j = 0; j < m; ++j) out[j] = dot_q8_scalar(w, row, cols, xs[j], xds[j]);
 }
 
-__attribute__((target("avx2,fma"))) void mdot_nvfp4_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
-                                                         const float * const * xds, float * out) {
-    const uint8_t * v = w.p + row * w.row_bytes;
-    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+// The token count is a template parameter so the accumulators live in registers (a runtime-indexed array of
+// __m256 spills to the stack every step: the prototype paid almost a whole single-token pass per extra token).
+// NVFP4 against M tokens whose int8 activations were shifted to unsigned (xu = xq + 128): maddubs(xu, w) needs no
+// per-token sign trick; the shift adds 128 * (sum of the weights), subtracted per 4-byte lane (computed once per
+// weight block, shared by all M tokens). No int16 saturation: |w| <= 12, so a pair is at most 2 * 255 * 12.
+template <int M>
+__attribute__((target("avx2,fma"))) inline void mdot_nvfp4_m(const uint8_t * v, const uint8_t * a, int cols, const int8_t * const * xs,
+                                                           const float * const * xds, float * out) {
     const __m128i lut128 = _mm_loadu_si128((const __m128i *) tables::kvalues_fp4);
     const __m256i lut = _mm256_set_m128i(lut128, lut128);
     const __m128i m4 = _mm_set1_epi8(0x0F);
-    __m256 acc[8];
-    for (int j = 0; j < 8; ++j) acc[j] = _mm256_setzero_ps();
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i u128 = _mm256_set1_epi8((char) 0x80);
+    const uint8_t * x[M];
+    const float * xd[M];
+    __m256 acc[M];
+    for (int j = 0; j < M; ++j) {
+        x[j] = (const uint8_t *) xs[j];
+        xd[j] = xds[j];
+        acc[j] = _mm256_setzero_ps();
+    }
     for (int c = 0; c < cols / 32; ++c) {
         const int b = c / 2, h = c % 2;
         const __m128i raw = _mm_loadu_si128((const __m128i *) (v + 32 * b + 16 * h));
         const __m128i lo = _mm_and_si128(raw, m4), hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);
         const __m256i wv = _mm256_shuffle_epi8(lut, _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi)));
-        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const __m256i corr = _mm256_madd_epi16(_mm256_maddubs_epi16(u128, wv), ones);
         const __m256 sc = _mm256_set_m128(_mm_set1_ps(g_ue4m3[a[4 * b + 2 * h + 1]]), _mm_set1_ps(g_ue4m3[a[4 * b + 2 * h]]));
-        for (int j = 0; j < m; ++j) {
-            const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * c));
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), _mm256_set1_epi16(1));
-            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(sc, _mm256_set1_ps(xds[j][c])), acc[j]);
+#pragma GCC unroll 8
+        for (int j = 0; j < M; ++j) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[j] + 32 * c));
+            const __m256i p = _mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones), corr);
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(sc, _mm256_broadcast_ss(xd[j] + c)), acc[j]);
         }
     }
-    for (int j = 0; j < m; ++j) out[j] = hsum(acc[j]);
+    for (int j = 0; j < M; ++j) out[j] = hsum(acc[j]);
+}
+
+__attribute__((target("avx2,fma"))) void mdot_nvfp4_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
+                                                         const float * const * xds, float * out) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    switch (m) {
+        case 1: return mdot_nvfp4_m<1>(v, a, cols, xs, xds, out);
+        case 2: return mdot_nvfp4_m<2>(v, a, cols, xs, xds, out);
+        case 3: return mdot_nvfp4_m<3>(v, a, cols, xs, xds, out);
+        case 4: return mdot_nvfp4_m<4>(v, a, cols, xs, xds, out);
+        case 5: return mdot_nvfp4_m<5>(v, a, cols, xs, xds, out);
+        case 6: return mdot_nvfp4_m<6>(v, a, cols, xs, xds, out);
+        case 7: return mdot_nvfp4_m<7>(v, a, cols, xs, xds, out);
+        default: return mdot_nvfp4_m<8>(v, a, cols, xs, xds, out);
+    }
+}
+
+template <int M>
+__attribute__((target("avx2,fma"))) inline void mdot_q8_m(const uint8_t * v, const uint8_t * a, int cols, const int8_t * const * xs,
+                                                         const float * const * xds, float * out) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t * x[M];
+    const float * xd[M];
+    __m256 acc[M];
+    for (int j = 0; j < M; ++j) {
+        x[j] = xs[j];
+        xd[j] = xds[j];
+        acc[j] = _mm256_setzero_ps();
+    }
+    for (int b = 0; b < cols / 32; ++b) {
+        const __m256i wv = _mm256_loadu_si256((const __m256i *) (v + 32 * b));
+        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const __m256 d = _mm256_set1_ps(h2f(a + 2 * b));
+#pragma GCC unroll 8
+        for (int j = 0; j < M; ++j) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[j] + 32 * b));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), ones);
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(d, _mm256_broadcast_ss(xd[j] + b)), acc[j]);
+        }
+    }
+    for (int j = 0; j < M; ++j) out[j] = hsum(acc[j]);
 }
 
 __attribute__((target("avx2,fma"))) void mdot_q8_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
                                                       const float * const * xds, float * out) {
     const uint8_t * v = w.p + row * w.row_bytes;
     const uint8_t * a = w.aux + row * w.aux_row_bytes;
-    __m256 acc[8];
-    for (int j = 0; j < 8; ++j) acc[j] = _mm256_setzero_ps();
-    for (int b = 0; b < cols / 32; ++b) {
-        const __m256i wv = _mm256_loadu_si256((const __m256i *) (v + 32 * b));
-        const __m256i ws = _mm256_sign_epi8(wv, wv);
-        const float d = h2f(a + 2 * b);
-        for (int j = 0; j < m; ++j) {
-            const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * b));
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), _mm256_set1_epi16(1));
-            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(d * xds[j][b]), acc[j]);
-        }
+    switch (m) {
+        case 1: return mdot_q8_m<1>(v, a, cols, xs, xds, out);
+        case 2: return mdot_q8_m<2>(v, a, cols, xs, xds, out);
+        case 3: return mdot_q8_m<3>(v, a, cols, xs, xds, out);
+        case 4: return mdot_q8_m<4>(v, a, cols, xs, xds, out);
+        case 5: return mdot_q8_m<5>(v, a, cols, xs, xds, out);
+        case 6: return mdot_q8_m<6>(v, a, cols, xs, xds, out);
+        case 7: return mdot_q8_m<7>(v, a, cols, xs, xds, out);
+        default: return mdot_q8_m<8>(v, a, cols, xs, xds, out);
     }
-    for (int j = 0; j < m; ++j) out[j] = hsum(acc[j]);
 }
 
 using MDotFn = void (*)(const W &, size_t, int, int, const int8_t * const *, const float * const *, float *);
@@ -290,6 +342,9 @@ void CpuExperts::run_batch(const W & gu, const float * gscale, const W & dn, con
     xd_.resize((size_t) n * gcols / 32);
     for (int t = 0; t < n; ++t)
         quantize(x + (size_t) t * D, gcols, xq_.data() + (size_t) t * gcols, xd_.data() + (size_t) t * gcols / 32);
+    // the NVFP4 batched dot reads activations shifted to unsigned (see mdot_nvfp4_m)
+    if (avx2_ && gu.ktype == q::NVFP4R)
+        for (size_t i = 0; i < (size_t) n * gcols; ++i) xq_[i] = (int8_t) (uint8_t) ((int) xq_[i] + 128);
     // group the (token, slot) pairs by expert (experts on the GPU, id < 0, are skipped)
     bex_.clear();
     bpairs_.clear();
@@ -332,14 +387,22 @@ void CpuExperts::run_batch(const W & gu, const float * gscale, const W & dn, con
     for (int pi = 0; pi < (int) bpairs_.size(); ++pi) {
         const int p = bpairs_[pi];
         quantize(act_.data() + (size_t) p * nff, dcols, aq_.data() + (size_t) p * dcols, ad_.data() + (size_t) p * dcols / 32);
+        if (avx2_ && dn.ktype == q::NVFP4R)
+            for (int i = 0; i < dcols; ++i) aq_[(size_t) p * dcols + i] = (int8_t) (uint8_t) ((int) aq_[(size_t) p * dcols + i] + 128);
     }
-    // down over output rows: each row walks the distinct experts once, adding into each of their tokens
-    parallel(D, [&](int b, int e) {
+    // down over tiles of output rows: per tile, each distinct expert's rows are one contiguous run in memory (the
+    // prefetcher streams it), added into each of the expert's tokens. Row by row over all experts was ~20 scattered
+    // 650-byte reads per row.
+    constexpr int TR = 32;
+    parallel((D + TR - 1) / TR, [&](int b, int e) {
         const int8_t * xs[8];
         const float * xds[8];
         float o[8];
-        for (int i = b; i < e; ++i) {
-            float acc[8] = {};
+        float acc[8][TR];
+        for (int tile = b; tile < e; ++tile) {
+            const int i0 = tile * TR, i1 = std::min(D, i0 + TR);
+            for (int t = 0; t < n; ++t)
+                for (int r = 0; r < TR; ++r) acc[t][r] = 0.0f;
             for (int ei = 0; ei < ne; ++ei) {
                 const int ex = bex_[ei], p0 = boff_[ei], m = boff_[ei + 1] - p0;
                 for (int j = 0; j < m; ++j) {
@@ -347,14 +410,17 @@ void CpuExperts::run_batch(const W & gu, const float * gscale, const W & dn, con
                     xs[j] = aq_.data() + (size_t) p * dcols;
                     xds[j] = ad_.data() + (size_t) p * dcols / 32;
                 }
-                ddot(dn, (size_t) ex * D + i, dcols, m, xs, xds, o);
                 const float ds = dscale ? dscale[ex] : 1.0f;
-                for (int j = 0; j < m; ++j) {
-                    const int p = bpairs_[p0 + j];
-                    acc[p / nu] += o[j] * wts[p] * ds;
+                for (int i = i0; i < i1; ++i) {
+                    ddot(dn, (size_t) ex * D + i, dcols, m, xs, xds, o);
+                    for (int j = 0; j < m; ++j) {
+                        const int p = bpairs_[p0 + j];
+                        acc[p / nu][i - i0] += o[j] * wts[p] * ds;
+                    }
                 }
             }
-            for (int t = 0; t < n; ++t) y[(size_t) t * D + i] = acc[t];
+            for (int t = 0; t < n; ++t)
+                for (int i = i0; i < i1; ++i) y[(size_t) t * D + i] = acc[t][i - i0];
         }
     });
 }

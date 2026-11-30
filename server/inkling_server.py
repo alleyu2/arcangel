@@ -582,14 +582,20 @@ class Server:
             raise ValueError("--spec-dspark and --spec-copy are mutually exclusive")
         if dspark_path and dflash2_dir:
             raise ValueError("--spec-dspark and --spec-dflash2 are mutually exclusive")
-        # The fast batched verify does not run with offloaded (CPU) experts, and the prompt-path fallback costs
-        # more than speculation saves: turn it off rather than run slower than plain decoding.
-        if (dspark_path or dflash2_dir or getattr(args, "spec_copy", False)) and os.environ.get("INK_OFFLOAD", "none") not in ("", "none"):
-            print("speculative decoding: off (not supported with expert offloading, INK_OFFLOAD)", flush=True)
+        # With expert offloading, checks run the offloaded layers' experts on the CPU, batched over the check's tokens
+        # (CpuExperts::run_batch), next to the cached ones on the GPU: copy drafting and DFlash2 work there too
+        # (B580, UD-Q4_K_XL offload: +5% prose, +21% new code, +64% a file rewrite). ARCANGEL_OFFLOAD_SPEC=0 turns them
+        # off there; DSpark stays off with offloading.
+        offload = os.environ.get("INK_OFFLOAD", "none") not in ("", "none")
+        if offload and (dspark_path or dflash2_dir or getattr(args, "spec_copy", False)):
+            if os.environ.get("ARCANGEL_OFFLOAD_SPEC", "") == "0":
+                print("speculative decoding: off with expert offloading (ARCANGEL_OFFLOAD_SPEC=0)", flush=True)
+                dflash2_dir = None
+                args.spec_dflash2 = None
+                args.spec_copy = False
+            elif dspark_path:
+                print("speculative decoding: DSpark is not used with expert offloading", flush=True)
             dspark_path = None
-            dflash2_dir = None
-            args.spec_dflash2 = None
-            args.spec_copy = False
             args.spec_dspark = None
         t0 = time.time()
         self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,

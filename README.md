@@ -148,7 +148,7 @@ same model.
 | 32k | **883** | |
 | 90k | **705** (131 s) | does not fit |
 
-**Speculative decoding** (on by default in the full-VRAM setups) guesses several tokens ahead and checks them in
+**Speculative decoding** (on by default) guesses several tokens ahead and checks them in
 one batch: the output is the same, only faster. Copy drafting repeats text from the conversation (file rewrites,
 quoted code in edits), and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a
 small drafter trained for Inkling 2 Mini, guesses new text; a draft is only checked as far as its own confidence
@@ -170,6 +170,16 @@ UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)
 speeds it up directly. On replayed real opencode traffic generation is a few tok/s lower than in the
 benchmark, because the cache of frequently used experts hits less often.
+
+**Speculative decoding with offloading** (nightly, on by default; `ARCANGEL_OFFLOAD_SPEC=0` turns it off): a check runs
+the CPU's experts for all its tokens at once, next to the cached ones on the GPU, so a check of 4 tokens costs ~1.8
+decode steps. Copy drafting and DFlash2 as in the full-VRAM setups, measured through the server at temperature 0:
+
+| | speculation off | copy drafting + DFlash2 |
+|---|---|---|
+| Short answer (prose) | 44.2 tok/s | 46.2 tok/s |
+| New code (1,200 tokens) | 42.8 | 51.9 |
+| Rewriting a file (2,300 tokens) | 44.9 | 73.4 |
 
 ### Arc Pro B60 (24 GB)
 
@@ -243,7 +253,8 @@ timings and how much of the context is in use.
 | `ARCANGEL_PORT` | API port (default 8082) |
 | `ARCANGEL_REASONING` | default reasoning effort: `low` (the model's own default, `high`, is slow); requests can pass `reasoning_effort` |
 | `ARCANGEL_OFFLOAD` | offload setup: the layers whose experts stay in RAM |
-| `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (default for full VRAM) or the path of a DSpark GGUF; guesses per step (default 3) |
+| `ARCANGEL_SPEC`, `ARCANGEL_SPEC_K` | speculative decoding: `copy` (the default) or the path of a DSpark GGUF; guesses per step (default 3) |
+| `ARCANGEL_OFFLOAD_SPEC` | `0` turns speculative decoding off in the offload setups (on by default) |
 | `ARCANGEL_DFLASH2` | the DFlash2 draft model's folder (default: the installer's, `~/.local/share/arcangel/dflash2`, when it is there); `off` turns it off |
 | `ARCANGEL_GPU_SAMPLE` | `0` samples on the CPU (Python) instead of the GPU; the GPU is used for requests without `top_p` / `top_k` |
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
@@ -262,7 +273,7 @@ timings and how much of the context is in use.
 - **DSpark** is an optional draft model:
   `ARCANGEL_SPEC=/path/to/dspark-Inkling-2-Mini-Q8_0.gguf` (the current file from Unsloth's repository; the
   `_Old` one does not work). It helps on Lunar Lake and is slower than copy drafting on discrete cards.
-  Speculative decoding is switched off automatically with offloading.
+  With offloading, copy drafting and DFlash2 work too (DSpark does not).
 
 ### Two cards (experimental)
 

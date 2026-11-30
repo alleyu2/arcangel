@@ -1,6 +1,6 @@
 // bench-cpu-experts MODEL.gguf ROUTE_LOG   (run with the offload recipe's INK_OFFLOAD)
 //
-// Prototype measurement for speculative checks in the offload setup: the CPU experts of n consecutive tokens, as n
+// Measurement for speculative checks in the offload setup: the CPU experts of n consecutive tokens, as n
 // one-token calls (what decoding does) against one batched call (CpuExperts::run_batch: each distinct expert read once).
 // ROUTE_LOG: INK_ROUTE_LOG output of a real decode ("layer id id ..." per token and CPU-expert layer), so the overlap
 // of experts between consecutive tokens is the real one. Activations are random; outputs of the two paths compared.

@@ -1,4 +1,7 @@
-# Speculative decoding for the offload setup (planned, parked)
+# Speculative decoding for the offload setup
+
+**Status, 2026-11-30: built (nightly), on by default in the offload setups.** See "Built" at the end; the rest of
+this note is the plan and the prototype it started from.
 
 Status, 2026-11-28: copy drafting and DFlash2 are on by default for full-VRAM setups and switched off with
 `INK_OFFLOAD` (the server prints "speculative decoding: off (not supported with expert offloading)"). This note is
@@ -61,3 +64,48 @@ Worth revisiting with a CPU that has more cores, AVX-512 VNNI (int8 dot products
 with a cheaper batched kernel (unsigned activations against the signed 4-bit weights: no per-token sign ops,
 ~1/3 less arithmetic; safe from int16 saturation for NVFP4's +-12 range, not for Q8_0). Re-run
 `bench-cpu-experts` first: the check costs above follow directly from its table.
+
+## Built (2026-11-30)
+
+The prototype's batched kernel was compute-bound because of its structure, not the CPU:
+
+- **Accumulators in registers.** `mdot_*` kept per-token accumulators in an array indexed by a runtime token count,
+  which the compiler spills to the stack every step; with the token count a template parameter (1-8) they stay in
+  registers. 6 threads, a check of 4: 4.08 -> 3.08 ms per layer.
+- **Down projection in row tiles.** Each thread takes 32 output rows and walks the distinct experts in the outer
+  loop, so each expert's rows for the tile are one contiguous run (was ~20 scattered 650-byte reads per row):
+  -> 2.93 ms. A check of 8: 6.56 -> 4.88 ms.
+- **Unsigned activations for NVFP4** (`xu = xq + 128`, the 128 * sum-of-weights correction computed once per block
+  and shared by the tokens): no measurable change here, kept (it is free).
+
+`bench-cpu-experts` (Q4_K_XL, layers 0-5 and 18-23 in RAM, real routing), per offloaded layer, 6 threads:
+
+| Tokens | distinct experts | one batched call | x a single token |
+|---|---|---|---|
+| 1 | 100% | 0.92 ms | 0.96 |
+| 2 | 81% | 1.69 | 1.76 |
+| 4 | 62% | 2.93 | 3.00 |
+| 8 | 46% | 4.88 | 5.06 |
+
+**Engine** (`vvisit`, verify.cpp): on a CPU-expert layer the router's pairs are split on the GPU: experts in the hot
+VRAM cache run through the usual grouped verify kernels on the cache's weights (pairs remapped to slots; the slots'
+scales in `cslot_gs_` / `cslot_ds_`), the rest go to pinned memory for `CpuExperts::run_batch`, which runs while the
+GPU does the cached ones; its sums are added before the convolution. Checks with CPU experts are submitted directly
+(no command graph: the host waits mid-check). Checks are at most 8 tokens; longer ones still take the prompt path.
+
+`test-verify` (Q4_K_XL offload, 8k context): a check of 2 / 4 / 8 tokens costs 1.34 / 1.76 / 2.53 decode steps
+(full VRAM: 1.46 / 2.10 / 3.32). KL against one token at a time stays within the engine's run-to-run noise (worst
+0.003-0.034 over three runs; argmax parity 0-3 near-tie flips, as on the single-card path).
+
+**Server** (B580, the offload recipe: UD-Q4_K_XL, 96k, 4-bit cache; greedy; `bench/sbench.py`):
+
+| Request | speculation off | copy drafting only | copy + DFlash2 |
+|---|---|---|---|
+| short (prose) | 44.2 tok/s | 45.1 | 46.2 |
+| code (new code, 1200 tokens) | 42.8 | 44.7 | 51.9 |
+| edit (rewrite a file, ~2300 tokens) | 44.9 | 63.9 | 73.4 |
+
+The hot-expert cache now leaves room for the drafter (`INK_RESERVE_MB`); with DFlash2 it held 8 experts per layer
+instead of 13, and the runs above include that cost. Next: graphs for these checks (direct submission costs host
+time between segments), and measuring at depth (30k+), where a check's attention grows.
+

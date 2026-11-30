@@ -1818,7 +1818,25 @@ void FastEngine::init_verify() {
     vargmax_val_ = dev<float>((size_t) VFAST * WG);
     vargmax_idx_ = dev<int32_t>((size_t) VFAST * WG);
     vargmax_out_ = dev<int32_t>(VFAST);
+    if (cpu_) {  // offload: the check's CPU experts
+        auto pin = [&](size_t bytes) {
+            void * p = sycl::malloc_host(bytes, q_);
+            if (!p) throw std::runtime_error("verify: pinned allocation failed");
+            allocs_.push_back(p);
+            return p;
+        };
+        hxv_ = (float *) pin((size_t) VFAST * D * sizeof(float));
+        hyv_ = (float *) pin((size_t) VFAST * D * sizeof(float));
+        hwv_ = (float *) pin((size_t) VFAST * h.n_used * sizeof(float));
+        hidv_ = (int32_t *) pin((size_t) VFAST * h.n_used * sizeof(int32_t));
+        vgids_ = dev<int32_t>((size_t) VFAST * h.n_used);
+        if (cache_slots_ > 0) {
+            cslot_gs_ = dev<float>((size_t) h.n_layer * cache_slots_);
+            cslot_ds_ = dev<float>((size_t) h.n_layer * cache_slots_);
+        }
+    }
     q_.wait();
+    fill_cslot_scales();
     vready_ = true;
 }
 
@@ -2121,16 +2139,55 @@ void FastEngine::vvisit(const Visit & v) {
     // 11: router + parallel single-WG bucketer
     run_vmv<VB>("v_router", router_plan);
     P("v_topk", (k_vtopk<VB>(q_, vrouter_, L.probs_b.ok() ? L.probs_b.f32() : nullptr, h.n_expert, h.n_used, h.w_scale, vids_, vwts_)));
-    P("v_group", (k_vgroup<VB>(q_, vids_, vntok_, h.n_expert, h.n_used, vpairs_, vtiles_)));
+
+    // Offloaded layer (CPU experts): the experts in the hot VRAM cache run on the GPU below (their pairs remapped to
+    // cache slots), the rest on the CPU at the same time, for all the check's tokens at once (CpuExperts::run_batch)
+    const bool cpu_layer = cpu_ && cpu_layer_[v.ip];
+    const int32_t * gids = vids_;
+    int gne = h.n_expert;
+    W gu = L.gate_up, dn = L.down;
+    const float * gsc = L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, * dsc = L.down_s.ok() ? L.down_s.f32() : nullptr;
+    bool gpu_experts = true;
+    if (cpu_layer) {
+        const int32_t * cmap = cache_slots_ > 0 ? cmap_ + (size_t) v.ip * h.n_expert : nullptr;
+        const int32_t * ids = vids_, * ntokp = vntok_;
+        const float * wts = vwts_;
+        int32_t * vg = vgids_, * hid = hidv_;
+        float * hw = hwv_;
+        const int np = VB * h.n_used, nu = h.n_used;
+        P("v_cpu_split", q_.parallel_for(sycl::range<1>(np), [=](sycl::id<1> id) {
+            const int p = (int) id[0];
+            const bool live = p < (*ntokp) * nu;
+            const int e = ids[p], sl = live && cmap ? cmap[e] : -1;
+            vg[p] = sl;
+            hid[p] = live && sl < 0 ? e : -1;
+            hw[p] = wts[p];
+        }));
+        P("v_cpu_x", q_.memcpy(hxv_, vf_, (size_t) vnh_ * D * sizeof(float)));
+        q_.wait();
+        gpu_experts = cache_slots_ > 0;
+        if (gpu_experts) {
+            const ExpertCache & c = ecache_[v.ip];
+            gids = vgids_;
+            gne = cache_slots_;
+            gu = c.gu;
+            dn = c.dn;
+            gsc = L.gate_up_s.ok() ? cslot_gs_ + (size_t) v.ip * cache_slots_ : nullptr;
+            dsc = L.down_s.ok() ? cslot_ds_ + (size_t) v.ip * cache_slots_ : nullptr;
+        }
+    }
+    P("v_zero", q_.memset(vo_, 0, (size_t) VB * D * sizeof(float)));
+    if (gpu_experts) {
+    P("v_group", (k_vgroup<VB>(q_, gids, vntok_, gne, h.n_used, vpairs_, vtiles_)));
 
     // 12a: grouped gate-up
     {
         bool q8 = false;
-        dispatch_type(L.gate_up.ktype, [&](auto tag) { q8 = has_vq8<decltype(tag)::value>(); });
+        dispatch_type(gu.ktype, [&](auto tag) { q8 = has_vq8<decltype(tag)::value>(); });
         if (q8) P("v_quant_x", (k_vquant_x<VB>(q_, vf_, vfq_, vfqd_, vfqs_)));
-        VGateUpArgs ga{wref(L.gate_up), vfq_, vfqd_, vfqs_, vf_, (int) L.gate_up.ne[0], (int) L.gate_up.ne[1], h.n_ff, h.n_used,
-                       L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, vpairs_, vtiles_, vact_, h.situ_beta, h.situ_lb};
-        dispatch_type(L.gate_up.ktype, [&](auto tag) {
+        VGateUpArgs ga{wref(gu), vfq_, vfqd_, vfqs_, vf_, (int) gu.ne[0], (int) L.gate_up.ne[1], h.n_ff, h.n_used,
+                       gsc, vpairs_, vtiles_, vact_, h.situ_beta, h.situ_lb};
+        dispatch_type(gu.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             if constexpr (has_vq8<T>()) {
                 if (gate_up_r && ga.nff % INK_VGUR == 0) {
@@ -2142,12 +2199,10 @@ void FastEngine::vvisit(const Visit & v) {
         });
     }
 
-    // 12b-13: grouped down + deferred 4-tap conv + fused vraw_ save + residual
-    P("v_zero", q_.memset(vo_, 0, (size_t) VB * D * sizeof(float)));
+    // 12b-13: grouped down (into vo_), then the CPU's experts, the deferred 4-tap conv, vraw_ save, residual
     {
-        VDownQ8Args da{wref(L.down), vaq_, vaqd_, vaqs_, vact_, (int) L.down.ne[0], h.n_used, vwts_,
-                       L.down_s.ok() ? L.down_s.f32() : nullptr, vpairs_, vtiles_, vo_};
-        dispatch_type(L.down.ktype, [&](auto tag) {
+        VDownQ8Args da{wref(dn), vaq_, vaqd_, vaqs_, vact_, (int) dn.ne[0], h.n_used, vwts_, dsc, vpairs_, vtiles_, vo_};
+        dispatch_type(dn.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             if constexpr (has_vdown_q8<T>()) {
                 if (down_q8 && da.cols % 32 == 0) {
@@ -2158,6 +2213,15 @@ void FastEngine::vvisit(const Visit & v) {
             }
             P("v_down", stage_tabs ? k_vdown_fp<T, VB, true>(q_, da) : k_vdown_fp<T, VB, false>(q_, da));
         });
+    }
+    }
+    if (cpu_layer) {  // the CPU's experts (while the GPU runs the cached ones), then added into vo_
+        cpu_->run_batch(L.gate_up, cpu_gs_[v.ip].empty() ? nullptr : cpu_gs_[v.ip].data(), L.down,
+                        cpu_ds_[v.ip].empty() ? nullptr : cpu_ds_[v.ip].data(), hxv_, hidv_, hwv_, vnh_, h.n_used, h.n_ff, D,
+                        h.situ_beta, h.situ_lb, hyv_);
+        float * vo = vo_;
+        const float * hy = hyv_;
+        P("v_cpu_add", q_.parallel_for(sycl::range<1>((size_t) vnh_ * D), [=](sycl::id<1> i) { vo[i] += hy[i]; }));
     }
     if (link_) xchg("vx_down", vo_, (size_t) VB * D);
     P("v_conv_ffn", (k_vconv_res<VB>(q_, vo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, vxb_, vxa_,
@@ -2221,7 +2285,7 @@ void FastEngine::build_vgraph(int bi) {
 
 bool FastEngine::can_fast_verify(int n) const {
     static const bool on = !getenv("INK_FAST_VERIFY") || std::string(getenv("INK_FAST_VERIFY")) != "0";
-    return on && n >= 1 && n <= VFAST && !cpu_;
+    return on && n >= 1 && n <= VFAST;  // with CPU experts (offload) too: checks are then submitted directly
 }
 
 int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
@@ -2236,7 +2300,8 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
     q_.memcpy(vtok_, pad, (size_t) vb * sizeof(int32_t));
     q_.memcpy(vpos0_, &pos0, sizeof(int32_t));
     q_.memcpy(vntok_, &n, sizeof(int32_t));
-    if (vuse_graph_ && !profile) {
+    vnh_ = n;
+    if (vuse_graph_ && !profile && !cpu_) {  // the CPU-expert layers wait on the host mid-check: no graph
         if (!vgraphs_[bi]) {
             if (bi == 0) build_vgraph<2>(0);
             else if (bi == 1) build_vgraph<4>(1);

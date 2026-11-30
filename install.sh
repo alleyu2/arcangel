@@ -296,7 +296,6 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
     echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) to $models_dir"
   fi
-  if [ -n "$offload" ]; then dflash2=0; fi
   if [ $dflash2 = 1 ]; then
     d2plan=$DATA/dflash2
     [ "$route" = docker ] && d2plan="the model's folder (mounted in the container)"
@@ -538,8 +537,7 @@ else
   ok "$model"
 fi
 
-# the DFlash2 draft model, for speculative decoding (full VRAM)
-if [ -n "$offload" ]; then dflash2=0; fi
+# the DFlash2 draft model, for speculative decoding
 if [ $dflash2 = 1 ]; then
   if get_dflash2 "$DATA/dflash2"; then ok "DFlash2 draft model ($DATA/dflash2)"; else
     warn "could not download the DFlash2 draft model (checksum or network): continuing without it (run install.sh again to retry)"
@@ -617,11 +615,12 @@ ARCANGEL_SETUP=$setup
 ARCANGEL_OFFLOAD=$offload
 $([ "$setup" != dual ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
   "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two with the most memory." "ARCANGEL_TP=2")
-# speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580).
-# Off with offloading (not supported there). Or a DSpark draft GGUF path (slower than plain on discrete cards).
-ARCANGEL_SPEC=$([ -z "$offload" ] && echo copy)
-# the DFlash2 draft model (full VRAM): guesses new text too, checked only when its confidence says it pays
-# (~+17% on top of copy drafting on a B580). "off" turns it off; the server also starts without it if it does not fit.
+# speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580). With
+# offloading too (ARCANGEL_OFFLOAD_SPEC=0 turns it off there). Or a DSpark draft GGUF path (full VRAM only; slower than
+# plain on discrete cards).
+ARCANGEL_SPEC=copy
+# the DFlash2 draft model: guesses new text too, checked only when its confidence says it pays (~+17% on top of copy
+# drafting on a B580). "off" turns it off; the server also starts without it if it does not fit.
 ARCANGEL_DFLASH2=$([ $dflash2 = 1 ] && echo "$DATA/dflash2" || echo off)
 ARCANGEL_PORT=$port
 ARCANGEL_REASONING=low
@@ -681,7 +680,6 @@ else
 fi
 model=$(realpath "$model")
 # the DFlash2 draft model next to the model, inside the folder compose.yaml mounts at /models
-if [ -n "$offload" ]; then dflash2=0; fi
 if [ $dflash2 = 1 ]; then
   if get_dflash2 "$(dirname "$model")/dflash2"; then ok "DFlash2 draft model ($(dirname "$model")/dflash2)"; else
     warn "could not download the DFlash2 draft model (checksum or network): continuing without it (run install.sh again to retry)"
@@ -718,8 +716,8 @@ set_env N_CTX "$ctx"
 set_env KV_BITS "$kv"
 if [ -n "$offload" ]; then set_env INK_OFFLOAD "$offload"; else unset_env INK_OFFLOAD; fi
 if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_TARGETS "$chip"; fi
-# speculative decoding (full VRAM): the server reads these from the container's environment
-if [ -z "$offload" ]; then set_env ARCANGEL_SPEC copy; else unset_env ARCANGEL_SPEC; fi
+# speculative decoding: the server reads these from the container's environment
+set_env ARCANGEL_SPEC copy
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
 if [ "$setup" = dual ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
 grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2|ARCANGEL_TP)=' "$REPO/.env" | sed 's/^/    /'

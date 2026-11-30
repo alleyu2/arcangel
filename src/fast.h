@@ -242,6 +242,13 @@ private:
     size_t stage_bytes_ = 0;
     bool staged_ = false;
     void refresh_cache();
+    // speculative checks with CPU experts (offload): pinned inputs / results of the check's tokens for the CPU, the
+    // cached experts' slot per (token, expert) pair, and the per-slot scales the verify kernels read
+    float * hxv_ = nullptr, * hwv_ = nullptr, * hyv_ = nullptr;
+    int32_t * hidv_ = nullptr, * vgids_ = nullptr;
+    float * cslot_gs_ = nullptr, * cslot_ds_ = nullptr;  // device [n_layer][cache_slots_]
+    void fill_cslot_scales();
+    int vnh_ = 0;  // tokens in the check being run (host side)
     int tokens_since_refresh_ = 0;
     bool cache_warm_ = false;
 public:

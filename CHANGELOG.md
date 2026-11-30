@@ -21,6 +21,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   Checked with both halves on one B580, not yet on two cards. See docs/tensor_parallel.md.
 - **Faster unpacking**: NVFP4 experts (most of every Q4 recipe) and IQ2_XXS / IQ2_XS: UD-Q2_K_XL +1.3%, the
   UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
+- **Speculative decoding with offloading**: copy drafting and DFlash2 now run in the offload setups too. A check runs
+  the CPU's experts for all its tokens at once (each distinct expert read once; a new batched AVX2 kernel), next to the
+  cached experts on the GPU. B580, UD-Q4_K_XL offload: +5% prose, +21% new code, +64% rewriting a file.
+  `ARCANGEL_OFFLOAD_SPEC=0` turns it off.
 - **Longer answers**: the default output limit is 32768 tokens (was 8192), in the server and the installer's
   opencode settings.
 - Releases: the nightly pre-release and stable releases are published only after their image builds; a quick CI
