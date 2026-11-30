@@ -78,11 +78,11 @@ inline float unit_dot(const UnitRaw & u, const sycl::int4 x0, const sycl::int4 x
                 signs = (wv[1] >> (8 * l)) & 0xFF;
             } else if constexpr (T == q::IQ2_XXSR) {
                 g32 = (const uint32_t *) tb.iq2xxs + 2 * ((wv[0] >> (8 * l)) & 0xFF);
-                signs = tb.ksigns[(wv[1] >> (7 * l)) & 127];
+                signs = q::ksign8((wv[1] >> (7 * l)) & 127);
             } else {  // IQ2_XSR
                 const uint32_t v = (wv[l / 2] >> (16 * (l % 2))) & 0xFFFF;
                 g32 = (const uint32_t *) tb.iq2xs + 2 * (v & 511);
-                signs = tb.ksigns[v >> 9];
+                signs = q::ksign8(v >> 9);
             }
             const uint32_t glo = g32[0], ghi = g32[1];
             const int32_t xa = l < 2 ? x0[2 * l] : x1[2 * l - 4], xb = l < 2 ? x0[2 * l + 1] : x1[2 * l - 3];

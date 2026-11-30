@@ -90,6 +90,12 @@ W load_impl(sycl::queue & q, const GgufFile & f, const std::string & name, bool 
             for (int64_t b = 0; b < n64; ++b) {
                 std::memcpy(v + b * 32, src + b * 36 + 4, 32);
                 std::memcpy(a + b * 4, src + b * 36, 4);
+                // negative zero (code 8) -> zero (code 0): the same value, and the fast decode (fp4x8) relies on it
+                for (int k = 0; k < 32; ++k) {
+                    uint8_t & c = v[b * 32 + k];
+                    if ((c & 0x0F) == 0x08) c &= 0xF0;
+                    if ((c & 0xF0) == 0x80) c &= 0x0F;
+                }
             }
         });
     }

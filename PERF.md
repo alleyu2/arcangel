@@ -534,3 +534,26 @@ All kernel/numeric changes were verified against pre-edit `libinkling.so` logits
 | Decode (`graph`, 8-bit / 4-bit KV, pos 16000, `INK_GUR=4`) | 16.04 / 16.31 tok/s | **18.33 / 18.56 tok/s** |
 | Prefill (2048 tokens, `chunk=256` / `512`, `INK_GUR=4`) | 174.8 tok/s (`chunk=256`) | **198.2 / 225.8 tok/s** |
 | Live server (`--chunk 512 --kv-bits 8`, greedy 512 tok) | 14.94 tok/s (mean) | **20.81 tok/s** (24.61 s) |
+
+## Unpacking cost and NVFP4 decode (2026-11-30, B580)
+
+Bandwidth each decode kernel reaches (UD-Q2_K_XL, pos 1000; peak 456 GB/s): Q8_0 340-390 GB/s; NVFP4 268; the
+codebook and 2-bit formats 135-206 (IQ1_S 135, IQ2_XXS 164, IQ2_XS 171, Q2_0 178, IQ2_S 206). The low-bit expert
+formats are limited by unpacking (codebook gathers, bit shuffling), not memory. UD-Q4_K_XL and UD-Q4_K_M keep the
+model's own NVFP4 experts in layers 0-19 (Q8_0 / Q5_K in 20-23), so on every Q4 recipe NVFP4 is most of the bytes.
+
+- **NVFP4: 8 codes per word (`fp4x8`).** The magnitudes of all 8 nibbles of a word are computed at once (they fit
+  in a nibble: <= 12), then split into two words of int8 and signed per byte as `(v ^ m) + (m & 1)`, which needs no
+  negative zeros: the repack (model.cpp) rewrites code 8 as 0. Exact against the old decode and the E2M1 table on
+  all 2^32 words. Q4_K_XL offload recipe (layers 6-17 on the GPU): gate_up 2.79 -> 2.65 ms (308 -> 325 GB/s), down
+  1.58 -> 1.37 ms (271 -> 315 GB/s). With the conversion removed entirely (`INK_NVFP4_LIGHT`, wrong values, a
+  ceiling measurement) the kernels reach ~350 GB/s, so the rest of the gap to Q8_0 is kernel structure.
+- **IQ2_XXS / IQ2_XS signs computed (`ksign8`)**: the 8th sign bit is the parity of the 7 stored ones, one popcount
+  instead of a table gather per 8 values. IQ2_XXS 0.87 -> 0.81 ms, IQ2_XS 0.43 -> 0.40 ms.
+- End to end (graph decode, 32k context, against main built the same day): UD-Q2_K_XL 15.16 -> 14.95 ms/token at
+  pos 1000 (66.0 -> 66.9 tok/s), 16.76 -> 16.57 at pos 30000; UD-Q4_K_XL offload 20.5 -> 20.1 ms/token.
+- Tried, slower: down with 4 rows per sub-group (`INK_DR=4`, 1.37 -> 1.60 ms), gate_up with 8 (`INK_GUR=8`, 2.65 ->
+  3.22 ms), explicit software pipelining of the NVFP4 gate_up loads (2.65 -> 2.93 ms).
+- Removing unpacking from the Q2 recipes would mean expanding the codebooks: lossless 3-bit (2-bit level + sign)
+  costs +0.9 GiB for the loop-core layers alone, which a B580 at 96k does not have, and the IQ2 grid levels
+  (8, 25, 43, 62) are not evenly spaced, so a small decode step would remain.

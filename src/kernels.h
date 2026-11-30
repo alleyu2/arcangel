@@ -198,7 +198,7 @@ inline float lane_dot(const RowRef rr, int cols, const float * x, const float * 
                 float sum = 0.0f;
                 for (int l = 0; l < 4; ++l) {
                     const uint64_t grid = tb.iq2xxs[(a0 >> (8 * l)) & 0xFF];
-                    const uint32_t signs = tb.ksigns[(a1 >> (7 * l)) & 127];
+                    const uint32_t signs = q::ksign8((a1 >> (7 * l)) & 127);
                     for (int j = 0; j < 8; ++j) sum += (float) q::byte_of(grid, j) * (signs & (1u << j) ? -xs[8 * l + j] : xs[8 * l + j]);
                 }
                 acc += sum * db;
@@ -218,7 +218,7 @@ inline float lane_dot(const RowRef rr, int cols, const float * x, const float * 
                 for (int l = 0; l < 4; ++l) {
                     const uint32_t v = (wv[2 * h + l / 2] >> (16 * (l % 2))) & 0xFFFF;
                     const uint64_t grid = tb.iq2xs[v & 511];
-                    const uint32_t signs = tb.ksigns[v >> 9];
+                    const uint32_t signs = q::ksign8(v >> 9);
                     float sum = 0.0f;
                     for (int j = 0; j < 8; ++j) sum += (float) q::byte_of(grid, j) * (signs & (1u << j) ? -xs[8 * l + j] : xs[8 * l + j]);
                     acc += sum * (l < 2 ? db0 : db1);
@@ -504,11 +504,11 @@ template <uint32_t T, class Emit> inline void step_decode(const RowRef rr, int s
                     signs = (wv[2 * h + 1] >> (8 * l)) & 0xFF;
                 } else if constexpr (T == q::IQ2_XXSR) {
                     grid = tb.iq2xxs[(wv[2 * h] >> (8 * l)) & 0xFF];
-                    signs = tb.ksigns[(wv[2 * h + 1] >> (7 * l)) & 127];
+                    signs = q::ksign8((wv[2 * h + 1] >> (7 * l)) & 127);
                 } else {
                     const uint32_t v = (wv[2 * h + l / 2] >> (16 * (l % 2))) & 0xFFFF;
                     grid = tb.iq2xs[v & 511];
-                    signs = tb.ksigns[v >> 9];
+                    signs = q::ksign8(v >> 9);
                 }
                 const float dl = l < 2 ? db0 : db1;
                 for (int j = 0; j < 8; ++j) emit(c + 8 * l + j, dl * (float) q::byte_of(grid, j) * (signs & (1u << j) ? -1.0f : 1.0f));
@@ -641,11 +641,11 @@ template <uint32_t T, class EmitPair> inline void step_decode_packed(const RowRe
                     signs = (wv[2 * h + 1] >> (8 * l)) & 0xFF;
                 } else if constexpr (T == q::IQ2_XXSR) {
                     grid = tb.iq2xxs[(wv[2 * h] >> (8 * l)) & 0xFF];
-                    signs = tb.ksigns[(wv[2 * h + 1] >> (7 * l)) & 127];
+                    signs = q::ksign8((wv[2 * h + 1] >> (7 * l)) & 127);
                 } else {
                     const uint32_t v = (wv[2 * h + l / 2] >> (16 * (l % 2))) & 0xFFFF;
                     grid = tb.iq2xs[v & 511];
-                    signs = tb.ksigns[v >> 9];
+                    signs = q::ksign8(v >> 9);
                 }
                 const float dl = l < 2 ? db0 : db1;
                 for (int j = 0; j < 8; j += 2)
@@ -764,6 +764,9 @@ inline uint32_t byte_mask4(uint32_t n) { return ((n * 0x00204081u) & 0x01010101u
 inline uint32_t hi16x4(uint32_t bits4) { return ((bits4 * 0x00204081u) & 0x01010101u) << 4; }
 // 4 NVFP4 nibbles (one per byte, low 4 bits) -> 4 int8 values 2 * E2M1 = sign x {0, 1, 2, 3, 4, 6, 8, 12}
 inline int32_t fp4x4(uint32_t n) {
+#ifdef INK_NVFP4_LIGHT  // developer measurement only: no conversion (wrong values), the speed with free decoding
+    return (int32_t) (n & 0x0F0F0F0Fu);
+#endif
     const uint32_t m = n & 0x07070707u;
     const uint32_t gt4 = ((m + 0x03030303u) >> 3) & 0x01010101u;  // m > 4
     const uint32_t eq7 = ((m + 0x01010101u) >> 3) & 0x01010101u;  // m == 7
@@ -787,17 +790,43 @@ inline int32_t dp4a(int32_t a, int32_t b, int32_t c) {
 #endif
 }
 
+// 8 NVFP4 codes (a 32-bit word, a code per nibble) -> two words of 4 int8 values 2 * E2M1: lo from the low
+// nibbles, hi from the high ones. The magnitudes are computed for all 8 codes at once inside their nibbles (they fit:
+// <= 12); the sign is then applied per byte as (v ^ m) + (m & 1), which needs v != 0 wherever the sign bit is set:
+// the repacked layout (NVFP4R, model.cpp) has no negative zeros.
+inline void fp4x8(uint32_t w, int32_t & lo, int32_t & hi) {
+#ifdef INK_NVFP4_LIGHT
+    lo = (int32_t) (w & 0x0F0F0F0Fu);
+    hi = (int32_t) ((w >> 4) & 0x0F0F0F0Fu);
+    return;
+#endif
+    const uint32_t m = w & 0x77777777u;
+    const uint32_t gt4 = ((m + 0x33333333u) >> 3) & 0x11111111u;  // m >= 5
+    const uint32_t eq7 = ((m + 0x11111111u) >> 3) & 0x11111111u;  // m == 7
+    const uint32_t mask = (gt4 << 4) - gt4;                        // 0xF in those nibbles
+    const uint32_t v = m + (m & mask) - (0x44444444u & mask) + (eq7 << 1);  // 5 6 7 -> 6 8 12
+    const uint32_t s = (w >> 3) & 0x11111111u;                     // sign bits
+    const uint32_t vl = v & 0x0F0F0F0Fu, vh = (v >> 4) & 0x0F0F0F0Fu;
+    const uint32_t sl = s & 0x01010101u, sh = (s >> 4) & 0x01010101u;
+    lo = (int32_t) ((vl ^ ((sl << 8) - sl)) + sl);
+    hi = (int32_t) ((vh ^ ((sh << 8) - sh)) + sh);
+}
+
 inline float nvfp4_q8_dot(const RowRef rr, int ub, const sycl::int4 x0, const sycl::int4 x1) {
     const uint32_t * wp = (const uint32_t *) (rr.p + 16 * ub);
-    const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
-    int32_t is0 = dp4a(fp4x4(w0), x0[0], 0);
-    is0 = dp4a(fp4x4(w1), x0[1], is0);
-    is0 = dp4a(fp4x4(w0 >> 4), x0[2], is0);
-    is0 = dp4a(fp4x4(w1 >> 4), x0[3], is0);
-    int32_t is1 = dp4a(fp4x4(w2), x1[0], 0);
-    is1 = dp4a(fp4x4(w3), x1[1], is1);
-    is1 = dp4a(fp4x4(w2 >> 4), x1[2], is1);
-    is1 = dp4a(fp4x4(w3 >> 4), x1[3], is1);
+    int32_t l0, h0, l1, h1, l2, h2, l3, h3;
+    fp4x8(wp[0], l0, h0);
+    fp4x8(wp[1], l1, h1);
+    fp4x8(wp[2], l2, h2);
+    fp4x8(wp[3], l3, h3);
+    int32_t is0 = dp4a(l0, x0[0], 0);
+    is0 = dp4a(l1, x0[1], is0);
+    is0 = dp4a(h0, x0[2], is0);
+    is0 = dp4a(h1, x0[3], is0);
+    int32_t is1 = dp4a(l2, x1[0], 0);
+    is1 = dp4a(l3, x1[1], is1);
+    is1 = dp4a(h2, x1[2], is1);
+    is1 = dp4a(h3, x1[3], is1);
     const uint16_t sc = *(const uint16_t *) (rr.a + 2 * ub);
     return q::ue4m3((uint8_t) (sc & 0xFFu)) * (float) is0 + q::ue4m3((uint8_t) (sc >> 8)) * (float) is1;
 }

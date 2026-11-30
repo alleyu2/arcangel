@@ -51,15 +51,10 @@ inline DecodedU32 decode_unit_q8(const RowRef rr, int ib, const q::Tabs & tb) {
     DecodedU32 u{};
     if constexpr (T == q::NVFP4R) {
         const uint32_t * wp = (const uint32_t *) (rr.p + 16 * ib);
-        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
-        u.w[0] = fp4x4(w0);
-        u.w[1] = fp4x4(w1);
-        u.w[2] = fp4x4(w0 >> 4);
-        u.w[3] = fp4x4(w1 >> 4);
-        u.w[4] = fp4x4(w2);
-        u.w[5] = fp4x4(w3);
-        u.w[6] = fp4x4(w2 >> 4);
-        u.w[7] = fp4x4(w3 >> 4);
+        fp4x8(wp[0], u.w[0], u.w[2]);
+        fp4x8(wp[1], u.w[1], u.w[3]);
+        fp4x8(wp[2], u.w[4], u.w[6]);
+        fp4x8(wp[3], u.w[5], u.w[7]);
         const uint16_t sc = *(const uint16_t *) (rr.a + 2 * ib);
         u.s0 = q::ue4m3((uint8_t) (sc & 0xFFu));
         u.s1 = q::ue4m3((uint8_t) (sc >> 8));
@@ -152,11 +147,11 @@ inline DecodedU32 decode_unit_q8(const RowRef rr, int ib, const q::Tabs & tb) {
                 signs = (wv[1] >> (8 * l)) & 0xFF;
             } else if constexpr (T == q::IQ2_XXSR) {
                 g32 = (const uint32_t *) tb.iq2xxs + 2 * ((wv[0] >> (8 * l)) & 0xFF);
-                signs = tb.ksigns[(wv[1] >> (7 * l)) & 127];
+                signs = q::ksign8((wv[1] >> (7 * l)) & 127);
             } else {
                 const uint32_t v = (wv[l / 2] >> (16 * (l % 2))) & 0xFFFF;
                 g32 = (const uint32_t *) tb.iq2xs + 2 * (v & 511);
-                signs = tb.ksigns[v >> 9];
+                signs = q::ksign8(v >> 9);
             }
             u.w[2 * l + 0] = signed4(g32[0], byte_mask4(signs & 0xF));
             u.w[2 * l + 1] = signed4(g32[1], byte_mask4(signs >> 4));
@@ -463,7 +458,7 @@ inline DecodedU32 decode_dense_q8(const RowRef rr, int ib, const q::Tabs & tb) {
         const uint8_t * qs = b + 2 + 8 * c;
         const uint32_t a = q::rd32(b + 2 + 64 + 4 * c);
         for (int l = 0; l < 4; ++l) {
-            const uint32_t signs = tb.ksigns[(a >> (7 * l)) & 127];
+            const uint32_t signs = q::ksign8((a >> (7 * l)) & 127);
             u.w[2 * l + 0] = signed4(tb.iq3xxs[qs[2 * l + 0]], byte_mask4(signs & 0xF));
             u.w[2 * l + 1] = signed4(tb.iq3xxs[qs[2 * l + 1]], byte_mask4(signs >> 4));
         }

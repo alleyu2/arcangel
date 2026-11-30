@@ -44,6 +44,10 @@ inline float e8m0_half(uint8_t x) {
 }
 
 // ggml_ue4m3_to_fp32 (already halved to match kvalues_fp4 = 2 * E2M1)
+// IQ2_XXS / IQ2_XS / IQ3_XXS sign byte from its 7 stored bits: the 8th makes the parity even (= the ksigns_iq2xs
+// table, computed: one popcount instead of a table load per 8 values)
+inline uint32_t ksign8(uint32_t s7) { return s7 | ((uint32_t) (__builtin_popcount(s7) & 1) << 7); }
+
 inline float ue4m3(uint8_t x) {
     if (x == 0x7F) return 0.0f;
     const uint32_t e = (x >> 3) & 0xFu;
@@ -188,7 +192,7 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             const float db = d * (0.5f + (float) (a1 >> 28)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
                 const uint64_t grid = T.iq2xxs[(a0 >> (8 * l)) & 0xFF];
-                const uint8_t signs = T.ksigns[(a1 >> (7 * l)) & 127];
+                const uint8_t signs = (uint8_t) ksign8((a1 >> (7 * l)) & 127);
                 for (int j = 0; j < 8; ++j) out(8 * l + j, db * byte_of(grid, j) * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
             }
             break;
@@ -201,7 +205,7 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             for (int l = 0; l < 4; ++l) {
                 const uint16_t v = rd16(b + 2 + 2 * (4 * chunk + l));
                 const uint64_t grid = T.iq2xs[v & 511];
-                const uint8_t signs = T.ksigns[v >> 9];
+                const uint8_t signs = (uint8_t) ksign8(v >> 9);
                 const float dl = l < 2 ? db0 : db1;
                 for (int j = 0; j < 8; ++j) out(8 * l + j, dl * byte_of(grid, j) * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
             }
@@ -228,7 +232,7 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             const uint32_t a = rd32(b + 2 + 64 + 4 * chunk);
             const float db = d * (0.5f + (float) (a >> 28)) * 0.5f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t signs = T.ksigns[(a >> (7 * l)) & 127];
+                const uint8_t signs = (uint8_t) ksign8((a >> (7 * l)) & 127);
                 const uint32_t g1 = T.iq3xxs[qs[2 * l + 0]];
                 const uint32_t g2 = T.iq3xxs[qs[2 * l + 1]];
                 for (int j = 0; j < 4; ++j) {
