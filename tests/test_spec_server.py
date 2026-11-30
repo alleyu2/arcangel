@@ -145,6 +145,9 @@ class MockEngine:
         self.calls["dspark_inject"] += 1
         self.dspark_injected_until = pos0 + n
 
+    # the server's name since DFlash2: one inject for whichever drafter is open
+    drafter_inject = dspark_inject
+
     def dspark_draft_greedy(self, last_tok, pos0, k):
         assert self.dspark_injected_until == pos0, f"draft pos0={pos0} != injected={self.dspark_injected_until}"
         self.calls["dspark_draft"] += 1
@@ -177,6 +180,7 @@ def make_server(eng, tok, spec_copy=False, spec_dspark=None, spec_draft_k=3, spe
     s.eng = eng
     s.rng = np.random.default_rng(123)
     s.render = lambda body: ""
+    s.stats = {"started": 0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "gen_s": 0.0, "last": None, "last_at": None}
     return s
 
 

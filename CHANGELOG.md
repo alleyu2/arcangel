@@ -9,6 +9,9 @@ ArcAngel has two release channels:
   [nightly pre-release](https://github.com/itstxl/arcangel/releases/tag/nightly-build) lists what it has that the
   last stable release does not.
 
+A release is published only once its Docker image has built: if a build fails, the nightly pre-release stays on the
+last commit that built. Every push and pull request also gets a quick build and the CPU-only tests (ci.yml).
+
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
 ## Unreleased (nightly)
@@ -20,6 +23,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
 - **Longer answers**: the default output limit is 32768 tokens (was 8192), in the server and the installer's
   opencode settings.
+- Releases: the nightly pre-release and stable releases are published only after their image builds; a quick CI
+  build and the CPU-only tests run on every push and pull request (the server tests' mocks updated to pass again).
 - Fix: the prompt path saved part of the K/V convolution history from the wrong place whenever K and V were not
   contiguous (only with tensor parallel; single-card results were unaffected).
 

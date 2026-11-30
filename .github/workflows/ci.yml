@@ -1,0 +1,72 @@
+# Quick checks on every push to main / nightly and every pull request: the engine compiles and links (without the
+# ahead-of-time kernel compile that makes the image build take an hour), the CPU-only tests pass, and the scripts,
+# server and workflows parse. GitHub's runners have no GPU, so the GPU tests (test-forward, test-verify, test-tp)
+# are run on a card before pushing.
+name: ci
+
+on:
+  push:
+    branches: [main, nightly]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python environment
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q --disable-pip-version-check -r server/requirements.txt pytest pyyaml
+
+      - name: Scripts, server and workflows parse
+        run: |
+          bash -n install.sh uninstall.sh server/run.sh
+          /tmp/venv/bin/python -m py_compile server/inkling_server.py
+          /tmp/venv/bin/python -c "import glob, yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]"
+          awk -F'\t' '!/^#/ && NF && NF != 18 { print "cards.tsv: " $1 " has " NF " columns, want 18"; bad = 1 } END { exit bad }' cards.tsv
+
+      - name: Server tests
+        run: /tmp/venv/bin/python -m pytest -q tests/test_spec_server.py tests/test_chat_template.py
+
+      - name: CPU kernel-math tests
+        run: |
+          for t in test_spec_math_cpu test_dspark_math_cpu; do
+            g++ -std=c++20 -O2 -I src -o /tmp/$t tests/$t.cpp
+            /tmp/$t
+          done
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # the compiler the Docker image is built with
+      ONEAPI_VERSION: 2026.1.1-325
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: oneAPI compiler
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | sudo tee /etc/apt/keyrings/intel-oneapi.asc >/dev/null
+          echo 'deb [signed-by=/etc/apt/keyrings/intel-oneapi.asc] https://apt.repos.intel.com/oneapi all main' | sudo tee /etc/apt/sources.list.d/intel-oneapi.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ninja-build "intel-oneapi-compiler-dpcpp-cpp-2026.1=$ONEAPI_VERSION"
+
+      - name: Build everything (portable SPIR-V, no AOT)
+        run: |
+          source /opt/intel/oneapi/setvars.sh >/dev/null
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DINK_AOT=OFF
+          cmake --build build -j"$(nproc)"
+          # the server's library must not need the Level Zero development files (the image has the runtime only)
+          ! readelf -d build/libinkling.so | grep -q 'NEEDED.*libze_loader.so\]'
