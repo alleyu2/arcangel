@@ -10,6 +10,7 @@ request that extends it only processes the new tokens. When a request diverges f
 at the end of the last prompt and continues from there.
 """
 import argparse
+import subprocess
 import ctypes
 import hashlib
 import json
@@ -30,6 +31,22 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 HERE = Path(__file__).resolve().parent
+
+# The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
+__version__ = "1.0.0"
+
+
+def version_string():
+    """The release, plus the commit and branch when the server runs from a git checkout (not in the Docker image)."""
+    try:
+        git = lambda *a: subprocess.run(["git", "-C", str(HERE), *a], capture_output=True, text=True, timeout=2)
+        out, br = git("rev-parse", "--short", "HEAD"), git("rev-parse", "--abbrev-ref", "HEAD")
+        sha = out.stdout.strip() if out.returncode == 0 else None
+        branch = br.stdout.strip() if br.returncode == 0 else "?"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        sha = branch = None
+    return f"{__version__} ({branch} {sha})" if sha else __version__
+
 TEMPLATE_SHA256 = (HERE / "chat_template.sha256").read_text(encoding="ascii").strip()
 
 # special tokens of the Inkling 2 vocabulary
@@ -577,7 +594,8 @@ class Server:
         t0 = time.time()
         self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
                           dflash2_dir=dflash2_dir)
-        print(f"engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
+        self.version = version_string()
+        print(f"ArcAngel {self.version}: engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
@@ -793,7 +811,7 @@ def make_handler(server):
 
         def do_GET(self):
             if self.path == "/health":
-                return self._json(200, {"status": "ok"})
+                return self._json(200, {"status": "ok", "version": server.version})
             if self.path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
             if self.path.rstrip("/") == "/stats":
@@ -801,7 +819,7 @@ def make_handler(server):
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
                 st.update(busy=server.lock.locked(), n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
-                          kv_bits=server.args.kv_bits, name=server.args.name)
+                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 

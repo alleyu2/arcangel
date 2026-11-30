@@ -1,13 +1,18 @@
 # The runtime image (Dockerfile, target runtime) for Arc B570/B580/Pro B50/Pro B60 (bmg_g21), Pro B70 (bmg_g31) and
 # the Lunar Lake Arc 130V/140V iGPU (lnl_m),
-# published to ghcr.io/itstxl/arcangel from main with a build-provenance attestation, so a digest can be traced to the
-# commit and workflow that built it (gh attestation verify oci://ghcr.io/itstxl/arcangel@sha256:... --repo itstxl/arcangel).
+# published to ghcr.io/itstxl/arcangel with a build-provenance attestation, so a digest can be traced to the commit
+# and workflow that built it (gh attestation verify oci://ghcr.io/itstxl/arcangel@sha256:... --repo itstxl/arcangel).
+#   main (stable)   -> :latest, :stable, :sha-<commit>
+#   nightly         -> :nightly, :sha-<commit>
+#   tag vX.Y.Z      -> :vX.Y.Z, the image main built for that commit (no rebuild: the same digest and attestation;
+#                      the job waits up to 2 hours for main's build of the commit to finish)
 # GitHub-hosted runners have no GPU; the kernels are compiled ahead of time, so none is needed.
 name: release-image
 
 on:
   push:
-    branches: [main]
+    branches: [main, nightly]
+    tags: ['v*']  # path filters do not apply to tags
     paths:
       - Dockerfile
       - CMakeLists.txt
@@ -25,7 +30,7 @@ permissions:
   attestations: write
 
 concurrency:
-  group: release-image
+  group: release-image-${{ github.ref }}  # one build at a time per branch / tag; main and nightly build side by side
   cancel-in-progress: false
 
 env:
@@ -33,6 +38,7 @@ env:
 
 jobs:
   image:
+    if: startsWith(github.ref, 'refs/heads/')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -63,7 +69,9 @@ jobs:
           build-args: |
             INK_AOT_TARGETS=bmg_g21,bmg_g31,lnl_m
           tags: |
-            ${{ env.IMAGE }}:latest
+            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.IMAGE) || '' }}
+            ${{ github.ref == 'refs/heads/main' && format('{0}:stable', env.IMAGE) || '' }}
+            ${{ github.ref == 'refs/heads/nightly' && format('{0}:nightly', env.IMAGE) || '' }}
             ${{ env.IMAGE }}:sha-${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -79,3 +87,26 @@ jobs:
 
       - name: Digest
         run: echo "${{ env.IMAGE }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  version:
+    # a stable release tag: name the image main built for this commit
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the release image
+        run: |
+          src=${{ env.IMAGE }}:sha-${{ github.sha }}
+          for i in $(seq 1 120); do
+            docker buildx imagetools inspect "$src" >/dev/null 2>&1 && break
+            [ "$i" = 120 ] && { echo "no image $src after 2 hours: a release tag must point at a main commit whose image was built" >&2; exit 1; }
+            echo "waiting for $src ($i)"; sleep 60
+          done
+          docker buildx imagetools create -t ${{ env.IMAGE }}:${{ github.ref_name }} "$src"
+          docker buildx imagetools inspect ${{ env.IMAGE }}:${{ github.ref_name }} | tee -a "$GITHUB_STEP_SUMMARY"

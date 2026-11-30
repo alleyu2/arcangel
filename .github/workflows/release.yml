@@ -1,0 +1,31 @@
+# A stable release: pushing a vX.Y.Z tag (on main) creates its GitHub release from that version's section of
+# CHANGELOG.md and marks it the latest. The Docker image gets the same tag (release-image.yml).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_REF_NAME is not on main" >&2; exit 1; }
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$GITHUB_REF_NAME
+          awk -v h="## $v" '$0 ~ "^## " { p = index($0, h) == 1; next } p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "CHANGELOG.md has no section '## $v'" >&2; exit 1; }
+          gh release create "$v" --title "ArcAngel $v" --notes-file notes.md --latest --verify-tag

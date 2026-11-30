@@ -17,6 +17,7 @@ OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agent
 
 ## Contents
 
+- [Releases](#releases)
 - [Quick start](#quick-start)
 - [Supported GPUs](#supported-gpus)
 - [Performance](#performance)
@@ -26,6 +27,17 @@ OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agent
 - [How it works](#how-it-works)
 - [Development](#development)
 - [Contributors](#contributors)
+
+## Releases
+
+- **Stable** ([latest release](https://github.com/itstxl/arcangel/releases/latest)): the `main` branch, tagged
+  `vX.Y.Z` at each release. What a clone, the installer and `ghcr.io/itstxl/arcangel:latest` give you.
+- **Nightly**: the `nightly` branch, updated as work lands. New features arrive there first, some marked
+  experimental, and move to a stable release once they have been tested. `git checkout nightly && ./install.sh`
+  installs it (the Docker route then uses `ghcr.io/itstxl/arcangel:nightly`); `git checkout main` goes back.
+
+[CHANGELOG.md](CHANGELOG.md) lists what each release contains. The server prints its version at start-up and reports
+it in `GET /health`.
 
 ## Quick start
 

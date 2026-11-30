@@ -31,8 +31,15 @@ DFLASH2_REPO=incoai/Inkling-2-Mini-DFlash2
 DFLASH2_REV=4f9088ea66c21f2b99ed657d1941c306b03e84d2
 DFLASH2_CONFIG_SHA=d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa
 DFLASH2_WEIGHTS_SHA=217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee
-# the published Docker image (the Docker route pulls it; --build-image builds this checkout instead)
+# the published Docker image (the Docker route pulls it; --build-image builds this checkout instead): the stable
+# release from main, or the nightly image when this checkout is on the nightly branch (see CHANGELOG.md)
 IMAGE=ghcr.io/itstxl/arcangel:latest
+channel=stable
+if [ "$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null)" = nightly ]; then
+  IMAGE=ghcr.io/itstxl/arcangel:nightly
+  channel=nightly
+fi
+version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO/server/inkling_server.py" 2>/dev/null | head -1)
 
 route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 build_image=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
 dflash2=1
@@ -256,6 +263,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   fi
   echo
   echo "${B}==> Plan${N}"
+  echo "  release:   ArcAngel ${version:-?}, $channel$([ "$channel" = nightly ] && echo " (new features, some experimental; 'git checkout main' for the stable release)" || true)"
   echo "  setup:     $cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}"
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
   if [ -n "$have_model" ]; then
