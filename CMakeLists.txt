@@ -38,11 +38,12 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
+target_link_libraries(inkcore PUBLIC ze_loader)  # pinned uncached host memory for tensor parallel (device.cpp)
 
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp)
+target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -72,6 +73,15 @@ if(INK_LLAMA_TESTS)
   target_link_libraries(gguf-retype PRIVATE ${_llama_libs})
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
+
+add_executable(test-tp tests/test_tp.cpp)
+target_link_libraries(test-tp PRIVATE inkcore)
+
+add_executable(test-link tests/test_link.cpp)
+target_link_libraries(test-link PRIVATE inkcore)
+
+add_executable(test-shard tests/test_shard.cpp)
+target_link_libraries(test-shard PRIVATE inkcore)
 
 add_executable(test-verify tests/test_verify.cpp)
 target_link_libraries(test-verify PRIVATE inkcore)

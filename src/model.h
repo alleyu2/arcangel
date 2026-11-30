@@ -74,16 +74,32 @@ struct Schedule {
 
 Schedule make_schedule(const Hparams & h);  // n_pass < the model's: an early exit after that many loop passes
 
+// Tensor parallel (docs/tensor_parallel.md): shard `index` of `count` holds query heads, KV heads and expert widths
+// [index * n / count, (index + 1) * n / count) and the input columns of wo and the expert downs that go with them;
+// everything else is replicated. count = 1: the whole model.
+struct Shard {
+    int index = 0, count = 1;
+    bool on() const { return count > 1; }
+};
+
+// The part of a tensor a shard holds, as a new tensor whose data is `buf` (empty: the tensor is replicated and
+// returned unchanged). `full` is the unsliced model's hyperparameters. Throws when a split point is not on a
+// block boundary of the tensor's format.
+GgufTensor shard_tensor(const GgufTensor & t, const Hparams & full, Shard s, std::vector<uint8_t> & buf);
+
 class Model {
 public:
     // repack: store some formats in kernel-friendly layouts (the fast engine); the reference engine needs false
-    Model(sycl::queue & q, const GgufFile & f, bool repack = false);
+    // shard: this card's part of a tensor-parallel split (hp then holds the shard's head and expert widths)
+    Model(sycl::queue & q, const GgufFile & f, bool repack = false, Shard shard = {});
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
 
     Hparams hp;
-    W tok_embd, tok_norm, output, output_norm, output_res_query;
+    Hparams full;  // the unsliced model's (= hp without a shard)
+    Shard shard;
+    W tok_embd, tok_norm, output, output_norm, output_res_query;  // output: not loaded on shards > 0 (LM head on shard 0)
     std::vector<LayerW> layers;
     std::vector<LoopW> loops;
     Schedule schedule;

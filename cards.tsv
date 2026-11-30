@@ -12,6 +12,8 @@
 # oquant, okv, octx, olayers, ostatus: the offload recipe (--setup offload): quant, K/V bits, context, the
 #         layers whose routed experts stay in system RAM (INK_OFFLOAD: "once" = the 12 layers outside the loop,
 #         which run once per token), and its status
+# dquant, dkv, dctx, dstatus: the two-card recipe (--setup dual, EXPERIMENTAL tensor parallel: two of this card,
+#         each holding half of every layer and half the K/V cache; "-" = none)
 #
 # How the numbers were picked: weights + K/V cache + ~0.45 GiB of prompt buffers + 0.5 GiB safety margin +
 # ~1 GiB for a desktop on the same card must fit. K/V per token of context: ~9 KiB at 4 bits, ~17 KiB at 8.
@@ -21,11 +23,14 @@
 # Offload recipes: UD-Q4_K_XL with the experts of the single-pass layers (8.3 GiB) in pinned system RAM, computed
 # by the CPU during decode (needs ~32 GB of RAM). On the B60/B70, Q4_K_XL already fits, so their offload recipe
 # buys context instead (Q8_K_XL differs from Q4_K_XL only in BF16 dense layers and layers 20-23).
+# Two-card recipes, per card: half the weights (card 0 also the 0.27 GiB LM head) + half the K/V cache + the same
+# buffers and margin, with the desktop (~1 GiB) and the DFlash2 drafter (0.32 GiB) counted on card 0. On two B580s
+# Q4_K_XL (16.4 GiB) fits with 192k at 4 bits (~11.5 of 12 GiB on card 0).
 #
-#id	chip	vram	quant	kv	ctx	status	match	name	oquant	okv	octx	olayers	ostatus
-b570	bmg_g21	10	IQ1_S	4	32768	untested	Arc B570|8086:e20c	Arc B570 (10 GB)	Q4_K_XL	4	32768	0-6,18-23	untested
-b580	bmg_g21	12	Q2_K_XL	4	98304	tested	Arc B580|8086:e20b	Arc B580 (12 GB)	Q4_K_XL	4	98304	0-5,18-23	tested
-b50	bmg_g21	16	Q2_K_XL	8	262144	untested	Arc Pro B50|8086:e212	Arc Pro B50 (16 GB)	Q4_K_XL	8	262144	0-5,18-23	untested
-b60	bmg_g21	24	Q4_K_XL	8	262144	tested	Arc Pro B60|8086:e211	Arc Pro B60 (24 GB)	Q4_K_XL	4	1048576	0-5,18-23	tested
-b70	bmg_g31	32	Q4_K_XL	8	524288	tested	Arc Pro B70|Battlemage G31	Arc Pro B70 (32 GB)	Q4_K_XL	8	1048576	0-5,18-23	untested
-140v	lnl_m	32	Q4_K_M	8	32768	tested	Arc 140V|8086:64a0	Arc 140V (Lunar Lake)	Q2_K_XL	4	98304	none	untested
+#id	chip	vram	quant	kv	ctx	status	match	name	oquant	okv	octx	olayers	ostatus	dquant	dkv	dctx	dstatus
+b570	bmg_g21	10	IQ1_S	4	32768	untested	Arc B570|8086:e20c	Arc B570 (10 GB)	Q4_K_XL	4	32768	0-6,18-23	untested	Q2_K_XL	8	262144	untested
+b580	bmg_g21	12	Q2_K_XL	4	98304	tested	Arc B580|8086:e20b	Arc B580 (12 GB)	Q4_K_XL	4	98304	0-5,18-23	tested	Q4_K_XL	4	196608	untested
+b50	bmg_g21	16	Q2_K_XL	8	262144	untested	Arc Pro B50|8086:e212	Arc Pro B50 (16 GB)	Q4_K_XL	8	262144	0-5,18-23	untested	Q4_K_XL	8	524288	untested
+b60	bmg_g21	24	Q4_K_XL	8	262144	tested	Arc Pro B60|8086:e211	Arc Pro B60 (24 GB)	Q4_K_XL	4	1048576	0-5,18-23	tested	Q4_K_XL	8	1048576	untested
+b70	bmg_g31	32	Q4_K_XL	8	524288	tested	Arc Pro B70|Battlemage G31	Arc Pro B70 (32 GB)	Q4_K_XL	8	1048576	0-5,18-23	untested	Q4_K_XL	8	1048576	untested
+140v	lnl_m	32	Q4_K_M	8	32768	tested	Arc 140V|8086:64a0	Arc 140V (Lunar Lake)	Q2_K_XL	4	98304	none	untested	-	-	-	-

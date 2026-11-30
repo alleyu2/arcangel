@@ -7,7 +7,8 @@
 #
 # What it does (each step skips itself when already done, so re-running is safe):
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
-#      or context) or "offload" (part of the experts in system RAM: better quant or more context, slower)
+#      or context), "offload" (part of the experts in system RAM: better quant or more context, slower) or, with
+#      two of the same card, "dual" (EXPERIMENTAL: the model split across both cards)
 #   2. checks the build tools and GPU runtime (on Arch-based systems it can install them with pacman)
 #   3. downloads the model from Hugging Face (unsloth/Inkling-2-Mini-GGUF) and the tokenizer and chat
 #      template (thinkingmachines/Inkling-2-Mini)
@@ -50,7 +51,8 @@ usage() {
 
 Options:
   --card ID          card profile (see --list-cards); default: detected
-  --setup vram|offload  full-VRAM recipe (default) or the offload recipe (needs ~32 GB of system RAM)
+  --setup vram|offload|dual  full-VRAM recipe (default), the offload recipe (needs ~32 GB of system RAM), or
+                     the two-card recipe (EXPERIMENTAL: two of the same card, the model split across both)
   --docker           run the engine in a container (compose.yaml), nothing but Docker installed on the host
   --build-image      Docker route: build the image from this checkout instead of pulling the published one
   --native           build and run natively (the default when Docker is not chosen)
@@ -138,7 +140,8 @@ field() {  # field ID COLUMN
 if [ "${list:-0}" = 1 ]; then
   printf '%-6s %-22s  %-34s  %s\n' card name "full VRAM (--setup vram)" "offload (--setup offload)"
   profiles | awk -F'\t' '{ printf "%-6s %-22s  %-8s %5dk %s-bit %-10s  %-8s %5dk %s-bit, experts of layers %s in RAM, %s\n",
-    $1, $9, $4, $6 / 1024, $5, $7, $10, $12 / 1024, $11, $13, $14 }'
+    $1, $9, $4, $6 / 1024, $5, $7, $10, $12 / 1024, $11, $13, $14
+    if ($15 != "" && $15 != "-") printf "%-6s %-22s  two cards (--setup dual, EXPERIMENTAL): %s, %dk, %s-bit, %s\n", "", "", $15, $17 / 1024, $16, $18 }'
   exit 0
 fi
 
@@ -148,10 +151,10 @@ fi
 step "1/6 Card"
 
 gpus=$(lspci -nn 2>/dev/null | grep -Ei 'vga|display|3d' | grep -i '8086:' || true)
-detected=""
+detected="" ndetected=0
 if [ -n "$gpus" ]; then
   while IFS=$'\t' read -r id _ _ _ _ _ _ match _; do
-    if grep -Eqi "$match" <<<"$gpus"; then detected=$id; break; fi
+    if grep -Eqi "$match" <<<"$gpus"; then detected=$id; ndetected=$(grep -Eic "$match" <<<"$gpus"); break; fi
   done < <(profiles)
 fi
 [ -n "$gpus" ] && echo "$gpus" | sed 's/^/  found: /'
@@ -166,7 +169,7 @@ if [ -z "$card" ]; then
     i=0; ids=()
     while IFS=$'\t' read -r id chip vram quant kvb n status _ name _rest; do
       i=$((i + 1)); ids+=("$id")
-      mark=""; [ "$id" = "$detected" ] && mark=" ${G}<- detected${N}"
+      mark=""; [ "$id" = "$detected" ] && mark=" ${G}<- detected$([ "$ndetected" -ge 2 ] && echo " (x$ndetected)" || true)${N}"
       note=""; [ "$status" = untested ] && note=" (untested)"
       printf '  %d) %-22s %-8s %3sk context, %s-bit KV%s%s\n' $i "$name" "$quant" $((n / 1024)) "$kvb" "$note" "$mark"
     done < <(profiles)
@@ -186,15 +189,26 @@ if [ -z "$setup" ]; then
     setup=vram
   else
     echo
-    echo "  Two setups for the $cname:"
+    echo "  Setups for the $cname:"
     printf '    1) Full VRAM   %-8s %5sk context, %s-bit cache   everything on the card: fastest (%s)\n' \
       "$(field "$card" 4)" $(( $(field "$card" 6) / 1024 )) "$(field "$card" 5)" "$(field "$card" 7)"
     printf '    2) Offload     %-8s %5sk context, %s-bit cache   better quant or more context, about half the\n' \
       "$(field "$card" 10)" $(( $(field "$card" 12) / 1024 )) "$(field "$card" 11)"
     printf '                   generation speed: part of the experts in system RAM, needs ~32 GB of RAM (%s)\n' "$(field "$card" 14)"
     echo   "                   (this machine has ${mem_gib} GB)"
+    dual_ok=0
+    if [ "$card" = "$detected" ] && [ "$ndetected" -ge 2 ] && [ "$(field "$card" 15)" != "-" ] && [ -n "$(field "$card" 15)" ]; then
+      dual_ok=1
+      printf '    3) Two cards   %-8s %5sk context, %s-bit cache   EXPERIMENTAL: the model split across both cards\n' \
+        "$(field "$card" 15)" $(( $(field "$card" 17) / 1024 )) "$(field "$card" 16)"
+      echo   "                   (found $ndetected); faster decode and a better quant, not yet run on two cards"
+    fi
     read -r -p "  Which setup? [1] " pick
-    case ${pick:-1} in 1) setup=vram ;; 2) setup=offload ;; *) die "no such choice: $pick" ;; esac
+    case ${pick:-1} in
+      1) setup=vram ;; 2) setup=offload ;;
+      3) [ $dual_ok = 1 ] || die "no such choice: $pick"; setup=dual ;;
+      *) die "no such choice: $pick" ;;
+    esac
   fi
 fi
 case $setup in
@@ -205,14 +219,23 @@ case $setup in
     quant=$(field "$card" 10); status=$(field "$card" 14); offload=$(field "$card" 13)
     ctx=${ctx:-$(field "$card" 12)}; kv=${kv:-$(field "$card" 11)}
     [ "$mem_gib" -ge 28 ] || warn "the offload setup keeps ~8-9 GB of experts in RAM and wants ~32 GB in total; this machine has ${mem_gib} GB" ;;
-  *) die "--setup must be vram or offload" ;;
+  dual)
+    quant=$(field "$card" 15); status=$(field "$card" 18); offload=""
+    [ -n "$quant" ] && [ "$quant" != "-" ] || die "the $cname has no two-card recipe"
+    ctx=${ctx:-$(field "$card" 17)}; kv=${kv:-$(field "$card" 16)}
+    if [ $build_only = 0 ] && [ "$ndetected" -lt 2 ]; then
+      warn "--setup dual needs two ${cname}s; found ${ndetected} (the server will refuse to start with fewer than two GPUs)"
+    fi
+    warn "two cards (tensor parallel) is EXPERIMENTAL: checked with both halves on one B580, not yet on two cards."
+    warn "Please report how it runs (the server log's 'tensor parallel' line, tok/s, errors) in an issue." ;;
+  *) die "--setup must be vram, offload or dual" ;;
 esac
 [[ $kv =~ ^(4|8)$ ]] || die "--kv-bits must be 4 or 8"
 [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 4096 ] || die "--ctx must be a number >= 4096"
 gguf_name=Inkling-2-Mini-UD-$quant.gguf
-ok "$cname, $setup setup: $gguf_name, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip${offload:+, experts of layers $offload in RAM}"
+ok "$([ "$setup" = dual ] && echo "2x " || true)$cname, $setup setup: $gguf_name, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip${offload:+, experts of layers $offload in RAM}"
 if [ "$status" = untested ]; then
-  warn "this profile has not been run on a real $cname yet; the numbers come from its memory size."
+  warn "this profile has not been run on $([ "$setup" = dual ] && echo "two real ${cname}s" || echo "a real $cname") yet; the numbers come from its memory size."
   warn "If the server refuses to start for lack of VRAM, re-run with a smaller --ctx or --kv-bits 4."
 fi
 if [ -n "$detected" ] && [ "$detected" != "$card" ]; then
@@ -264,7 +287,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   echo
   echo "${B}==> Plan${N}"
   echo "  release:   ArcAngel ${version:-?}, $channel$([ "$channel" = nightly ] && echo " (new features, some experimental; 'git checkout main' for the stable release)" || true)"
-  echo "  setup:     $cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}"
+  echo "  setup:     $([ "$setup" = dual ] && echo "2x " || true)$cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}$([ "$setup" = dual ] && echo ", split across both cards (EXPERIMENTAL)" || true)"
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
   if [ -n "$have_model" ]; then
     echo "  model:     use $have_model"
@@ -554,9 +577,10 @@ probe=$(INK_OFFLOAD=$offload "$build/ink-probe" "$model" 2>&1) || {
 echo "$probe" | grep -E '^device:' | sed 's/^/  /'
 # VRAM estimate: weights + K/V cache (8 full-attention slots; the sliding-window slots are small) + ~0.45 GiB
 # of prompt buffers at 1024-token chunks + the engine's 0.5 GiB margin
-python3 - "$probe" "$ctx" "$kv" "$dflash2" <<'PY' || true
+python3 - "$probe" "$ctx" "$kv" "$dflash2" "$setup" <<'PY' || true
 import re, sys
 probe, ctx, kv, d2 = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
+dual = sys.argv[5] == "dual"
 w = float(re.search(r"^weights: ([0-9.]+) GiB", probe, re.M).group(1))
 off = re.search(r"^offloaded to system RAM: ([0-9.]+) GiB", probe, re.M)
 if off:
@@ -564,8 +588,10 @@ if off:
     print(f"  {float(off.group(1)):.1f} GiB of experts in system RAM (pinned)")
 m = re.search(r"memory ([0-9.]+) GiB total, ([0-9.]+) GiB free", probe)
 kvg = ctx * 8 * 2 * 1024 * (kv / 8 + 2 / 32) / 2**30
+if dual:  # per card (card 0: half the weights plus the LM head, the drafter)
+    w, kvg = w / 2 + 0.14, kvg / 2
 need = w + kvg + 0.45 + 0.5 + (0.32 if d2 else 0)
-print(f"  needs ~{need:.1f} GiB: weights {w:.1f}, {kv}-bit K/V cache {kvg:.1f}, buffers and margin 0.95"
+print(f"  needs ~{need:.1f} GiB{' on each card' if dual else ''}: weights {w:.1f}, {kv}-bit K/V cache {kvg:.1f}, buffers and margin 0.95"
       + (", DFlash2 drafter 0.32" if d2 else ""))
 if m:
     total, free = float(m.group(1)), float(m.group(2))
@@ -589,6 +615,8 @@ ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
 ARCANGEL_SETUP=$setup
 ARCANGEL_OFFLOAD=$offload
+$([ "$setup" != dual ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
+  "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two with the most memory." "ARCANGEL_TP=2")
 # speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580).
 # Off with offloading (not supported there). Or a DSpark draft GGUF path (slower than plain on discrete cards).
 ARCANGEL_SPEC=$([ -z "$offload" ] && echo copy)
@@ -693,7 +721,8 @@ if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_T
 # speculative decoding (full VRAM): the server reads these from the container's environment
 if [ -z "$offload" ]; then set_env ARCANGEL_SPEC copy; else unset_env ARCANGEL_SPEC; fi
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
-grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2)=' "$REPO/.env" | sed 's/^/    /'
+if [ "$setup" = dual ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
+grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2|ARCANGEL_TP)=' "$REPO/.env" | sed 's/^/    /'
 
 step "4/6 Image"
 # The published image (.github/workflows/release-image.yml) is this Dockerfile built for every chip in cards.tsv;
@@ -815,6 +844,7 @@ fi
 echo
 echo "${B}Done.${N} ArcAngel: $cname, $setup setup, $gguf_name, $((ctx / 1024))k context."
 echo "  switch:      ./install.sh --card $card --setup $([ $setup = vram ] && echo offload || echo vram)$([ "$route" = docker ] && echo " --docker")"
+[ "$setup" != dual ] || echo "  two cards:   EXPERIMENTAL; please report how it runs (journalctl --user -u arcangel: the 'tensor parallel' line, tok/s)"
 if [ "$route" = docker ]; then
   echo "  docker:      settings in $REPO/.env (compose.yaml); logs: docker compose --project-directory $REPO logs -f"
 fi

@@ -7,8 +7,10 @@
 #include "fast.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "tp_engine.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -19,9 +21,14 @@ namespace {
 struct Handle {
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
-    std::unique_ptr<ink::Model> model;
-    std::unique_ptr<ink::FastEngine> eng;
+    std::unique_ptr<ink::Model> own_model;
+    std::unique_ptr<ink::FastEngine> own_eng;
+    // tensor parallel (ARCANGEL_TP=2, experimental): eng / model are the lead shard's, tp drives both shards
+    std::unique_ptr<ink::TpEngine> tp;
+    const ink::Model * model = nullptr;
+    ink::FastEngine * eng = nullptr;
     std::map<int, ink::FastEngine::Snapshot> snaps;
+    std::map<int, ink::FastEngine::Snapshot> snaps1;  // tensor parallel: shard 1's half of each snapshot
     std::unique_ptr<ink::GgufFile> dspark_file;
     std::unique_ptr<ink::DsparkModel> dspark_model;
     std::unique_ptr<ink::DsparkEngine> dspark;
@@ -66,21 +73,46 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
     try {
         auto h = std::make_unique<Handle>();
         h->file = std::make_unique<ink::GgufFile>(path);
+        const char * tpe = getenv("ARCANGEL_TP");
+        if (tpe && std::string(tpe) != "0" && std::string(tpe) != "1" && *tpe) {
+            if (std::string(tpe) != "2") throw std::runtime_error("ARCANGEL_TP: only 2 cards are supported");
+            // ARCANGEL_TP_DEVS=a,b (default 0,1; "0,0" = both shards on one card, a test mode); ARCANGEL_TP_MODE=host
+            // for host-synchronised exchanges (debugging)
+            const char * de = getenv("ARCANGEL_TP_DEVS");
+            std::vector<int> devs;
+            if (de && *de) {
+                const std::string ds = de;
+                const size_t comma = ds.find(',');
+                if (comma == std::string::npos) throw std::runtime_error("ARCANGEL_TP_DEVS: two devices, e.g. 0,1");
+                devs = {std::atoi(ds.substr(0, comma).c_str()), std::atoi(ds.substr(comma + 1).c_str())};
+            } else {
+                devs = ink::tp_pick_devices();
+            }
+            const char * me = getenv("ARCANGEL_TP_MODE");
+            const ink::TpLink::Mode mode = me && std::string(me) == "host" ? ink::TpLink::HOST : ink::TpLink::EVENT;
+            h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, devs, mode);
+            h->q = h->tp->lead_queue();
+            h->model = &h->tp->lead_model();
+            h->eng = &h->tp->lead();
+            return h.release();
+        }
         h->q = ink::make_queue();
-        h->model = std::make_unique<ink::Model>(h->q, *h->file, true);
+        h->own_model = std::make_unique<ink::Model>(h->q, *h->file, true);
         if (prompt_chunk > 0) {
-            h->eng = std::make_unique<ink::FastEngine>(h->q, *h->model, n_ctx, true, prompt_chunk, kv_bits);
+            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits);
         } else {
             // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
             for (int c : {1024, 512, 256, 128}) {
                 try {
-                    h->eng = std::make_unique<ink::FastEngine>(h->q, *h->model, n_ctx, true, c, kv_bits);
+                    h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, c, kv_bits);
                     break;
                 } catch (const std::exception & e) {
                     if (c == 128) throw;
                 }
             }
         }
+        h->model = h->own_model.get();
+        h->eng = h->own_eng.get();
         return h.release();
     } catch (const std::exception & e) {
         g_error = e.what();
@@ -99,7 +131,8 @@ int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits)
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), n, pos0};
-        const auto & l = h->eng->verify(std::vector<int>(toks, toks + n), pos0);
+        const std::vector<int> t(toks, toks + n);
+        const auto & l = h->tp ? h->tp->verify(t, pos0) : h->eng->verify(t, pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
     });
@@ -109,7 +142,8 @@ int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t 
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), n, pos0};
-        const auto out = h->eng->verify_argmax(std::vector<int>(toks, toks + n), pos0);
+        const std::vector<int> t(toks, toks + n);
+        const auto out = h->tp ? h->tp->verify_argmax(t, pos0) : h->eng->verify_argmax(t, pos0);
         if (out_toks) std::memcpy(out_toks, out.data(), out.size() * sizeof(int32_t));
         return 0;
     });
@@ -118,6 +152,7 @@ int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t 
 // Early-exit logits (n_pass loop passes) for the token at pos, state left unchanged; then call ink_step.
 int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
     return guarded([&] {
+        if (((Handle *) hp)->tp) throw std::runtime_error("early-exit drafts are not supported with tensor parallel");
         const auto & l = ((Handle *) hp)->eng->draft(token, pos, n_pass);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
@@ -126,7 +161,9 @@ int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
 
 int ink_commit(void * hp, int keep) {
     return guarded([&] {
-        ((Handle *) hp)->eng->commit(keep);
+        auto * h = (Handle *) hp;
+        if (h->tp) h->tp->commit(keep);
+        else h->eng->commit(keep);
         return 0;
     });
 }
@@ -134,6 +171,7 @@ int ink_commit(void * hp, int keep) {
 int ink_dspark_open(void * hp, const char * path) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        if (h->tp) throw std::runtime_error("DSpark is not supported with tensor parallel (copy drafting and DFlash2 are)");
         h->dspark_file = std::make_unique<ink::GgufFile>(path);
         h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *h->model);
         h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *h->model, *h->dspark_model,
@@ -182,7 +220,8 @@ int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_lo
 int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        const auto & l = h->eng->prefill(std::vector<int>(toks, toks + n), pos0);
+        const std::vector<int> t(toks, toks + n);
+        const auto & l = h->tp ? h->tp->prefill(t, pos0) : h->eng->prefill(t, pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
     });
@@ -192,7 +231,7 @@ int ink_step(void * hp, int32_t tok, int pos, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), 1, pos};
-        const auto & l = h->eng->step(tok, pos);
+        const auto & l = h->tp ? h->tp->step(tok, pos) : h->eng->step(tok, pos);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
     });
@@ -202,7 +241,7 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), 1, pos};
-        return h->eng->step_argmax(tok, pos);
+        return h->tp ? h->tp->step_argmax(tok, pos) : h->eng->step_argmax(tok, pos);
     });
 }
 
@@ -212,7 +251,7 @@ int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) 
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), 1, pos};
-        return h->eng->step_sample(tok, pos, temp, seed);
+        return h->tp ? h->tp->step_sample(tok, pos, temp, seed) : h->eng->step_sample(tok, pos, temp, seed);
     });
 }
 
@@ -220,7 +259,8 @@ int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float te
     return guarded([&] {
         auto * h = (Handle *) hp;
         CostTimer ct{h->dflash2.get(), n, pos0};
-        const auto r = h->eng->verify_sample(std::vector<int>(toks, toks + n), pos0, temp, seed);
+        const std::vector<int> t(toks, toks + n);
+        const auto r = h->tp ? h->tp->verify_sample(t, pos0, temp, seed) : h->eng->verify_sample(t, pos0, temp, seed);
         *next = r[1];
         return r[0];
     });
@@ -275,7 +315,14 @@ int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int
 int ink_save(void * hp, int id, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        h->eng->save(h->snaps[id], pos);
+        if (h->tp) {
+            ink::TpEngine::Snapshot s;
+            h->tp->save(s, pos);
+            h->snaps[id] = std::move(s[0]);
+            h->snaps1[id] = std::move(s[1]);
+        } else {
+            h->eng->save(h->snaps[id], pos);
+        }
         if (h->dspark) h->dspark->save(h->dspark_snaps[id], pos);
         if (h->dflash2) h->dflash2->save(h->dflash2_snaps[id], pos);
         return 0;
@@ -288,7 +335,22 @@ int ink_restore(void * hp, int id) {
         auto * h = (Handle *) hp;
         auto it = h->snaps.find(id);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
-        h->eng->restore(it->second);
+        if (h->tp) {
+            ink::TpEngine::Snapshot s;  // the halves, moved in and back out (restore only reads them)
+            s[0] = std::move(it->second);
+            s[1] = std::move(h->snaps1[id]);
+            try {
+                h->tp->restore(s);
+            } catch (...) {
+                it->second = std::move(s[0]);
+                h->snaps1[id] = std::move(s[1]);
+                throw;
+            }
+            it->second = std::move(s[0]);
+            h->snaps1[id] = std::move(s[1]);
+        } else {
+            h->eng->restore(it->second);
+        }
         if (h->dspark) {
             auto dit = h->dspark_snaps.find(id);
             if (dit != h->dspark_snaps.end() && dit->second.pos >= 0) h->dspark->restore(dit->second);
@@ -307,9 +369,26 @@ int ink_stash(void * hp, int src, int dst) {
         auto * h = (Handle *) hp;
         auto it = h->snaps.find(src);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
-        ink::FastEngine::Snapshot tmp;
-        h->eng->stash(tmp, it->second);
-        h->snaps[dst] = std::move(tmp);
+        if (h->tp) {
+            ink::TpEngine::Snapshot sv, dv;
+            sv[0] = std::move(it->second);
+            sv[1] = std::move(h->snaps1[src]);
+            try {
+                h->tp->stash(dv, sv);
+            } catch (...) {
+                it->second = std::move(sv[0]);
+                h->snaps1[src] = std::move(sv[1]);
+                throw;
+            }
+            h->snaps[src] = std::move(sv[0]);
+            h->snaps1[src] = std::move(sv[1]);
+            h->snaps[dst] = std::move(dv[0]);
+            h->snaps1[dst] = std::move(dv[1]);
+        } else {
+            ink::FastEngine::Snapshot tmp;
+            h->eng->stash(tmp, it->second);
+            h->snaps[dst] = std::move(tmp);
+        }
         if (h->dspark) {
             auto dit = h->dspark_snaps.find(src);
             if (dit != h->dspark_snaps.end() && dit->second.pos >= 0) {
@@ -330,6 +409,7 @@ int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         h->snaps.erase(id);
+        h->snaps1.erase(id);
         h->dspark_snaps.erase(id);
         h->dflash2_snaps.erase(id);
         return 0;

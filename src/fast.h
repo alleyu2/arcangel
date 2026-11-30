@@ -16,6 +16,7 @@
 
 #include "cpu_experts.h"
 #include "model.h"
+#include "tp.h"
 
 namespace ink {
 
@@ -107,6 +108,15 @@ public:
     // Called after each visit of a prompt chunk with "l_out-<slot>", the device array [n][n_embd] and n.
     std::function<void(const std::string & name, const float * dev, int n)> bhook;
 
+    // Tensor parallel: this engine runs shard m.shard of a split model and meets its peer through `link` at the two
+    // exchanges of every layer visit (tp.h). Set before the first step; use_graph: record the decode command graph
+    // in segments between the exchanges (EVENT mode; HOST mode submits directly).
+    void set_link(TpLink * link, bool use_graph = true);
+    bool is_lead() const { return m_.shard.index == 0; }  // holds the LM head: logits come from this shard
+    // the forward passes without reading logits back (the other shard of a split model)
+    void run_only(int token, int pos) { run_step(token, pos); }
+    void verify_only(const std::vector<int> & tokens, int pos0);
+
     const Hparams & hp() const { return hp_; }
     uint64_t weight_bytes() const { return m_.weight_bytes; }
     bool graph_active() const { return !graphs_.empty(); }
@@ -127,6 +137,19 @@ public:
     std::function<void(const std::string & name, const float * dev, int64_t n)> hook;
 
 private:
+    TpLink * link_ = nullptr;
+    uint64_t xn_ = 0;               // exchanges in the current operation (ping-pong half; reset at each operation)
+    uint64_t mb_n_ = 0;             // exchanges so far (the link's mailbox index; equal on both shards)
+    bool xseg_ = false;             // the decode graph is in segments that end at the exchanges (EVENT mode)
+    float * xbuf_ = nullptr;        // decode: the partial sum of wo / the expert downs
+    // makes buf (n floats, this shard's partial) the sum over the shards
+    void xchg(const char * label, float * buf, size_t n);
+    // decode: the fused exchange (the producing kernel also wrote xpart2(); this adds the other shard's partial inside
+    // the convolution and residual)
+    float * xpart2() const;
+    void xconv_res(const char * label, const float * conv, float * hist, const float * res, float * out, bool drop);
+    sycl::event last_ev_;  // the last kernel P() saw (the producer an exchange waits for)
+
     void record();            // submit one whole token's kernels to q_
     void run_step(int token, int pos);  // execute one decode step into logits_dev_
     void prepare_jobs();      // build every job table once, submitting nothing

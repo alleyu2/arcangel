@@ -93,7 +93,8 @@ pick.
 
 ## Supported GPUs
 
-Every card has two recipes ([cards.tsv](cards.tsv)), and the installer asks which one you want:
+Every card has two recipes ([cards.tsv](cards.tsv)), and the installer asks which one you want (a third, for two of
+the same card, is [experimental](#two-cards-experimental)):
 
 - **Full VRAM**: the whole model on the GPU. The fastest, but the GPU's memory decides the quantization and
   the context.
@@ -248,6 +249,7 @@ timings and how much of the context is in use.
 | `ARCANGEL_EXPERT_CACHE_MB` | offload setup: VRAM for the cache of frequently used experts (default: what is free) |
 | `ARCANGEL_STASH_RAM_GB` | RAM for stashed conversations (default: a quarter of RAM) |
 | `ARCANGEL_DEVICE` | which GPU to use on multi-GPU machines (default: the one with the most memory) |
+| `ARCANGEL_TP`, `ARCANGEL_TP_DEVS` | **experimental**: `ARCANGEL_TP=2` splits the model across two cards (the two with the most memory, or `ARCANGEL_TP_DEVS=0,1`); see [Two cards](#two-cards-experimental) |
 
 ### Good to know
 
@@ -261,6 +263,27 @@ timings and how much of the context is in use.
   `ARCANGEL_SPEC=/path/to/dspark-Inkling-2-Mini-Q8_0.gguf` (the current file from Unsloth's repository; the
   `_Old` one does not work). It helps on Lunar Lake and is slower than copy drafting on discrete cards.
   Speculative decoding is switched off automatically with offloading.
+
+### Two cards (experimental)
+
+`ARCANGEL_TP=2` runs one model across two Xe2 cards (tensor parallel): each card holds half of every layer's
+attention heads, KV cache and expert width, so each needs about half the weights and half the cache. The cards
+exchange two small vectors per layer visit (96 per token), each waiting for the other through Level Zero events.
+Copy drafting and DFlash2 work as on one card; DSpark and expert offloading do not.
+
+The installer offers it when it finds two of the same card (`./install.sh --setup dual`), with a recipe per card
+in [cards.tsv](cards.tsv): on two B580s, UD-Q4_K_XL with a 192k context. By hand:
+
+```bash
+# ~/.config/arcangel/arcangel.env
+ARCANGEL_TP=2
+# ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two with the most memory)
+```
+
+It is new and has been checked with both halves on one B580 (the answers match the single-card engine's), not yet
+on two cards. If you try it, please report the server's `tensor parallel` log line, `tok/s` and any errors in an
+issue. `ARCANGEL_TP_P2P=0` turns off peer-to-peer copies between the cards; `ARCANGEL_TP_MODE=host` uses slower,
+host-synchronised exchanges for debugging.
 
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 

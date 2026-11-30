@@ -2074,6 +2074,7 @@ void FastEngine::vvisit(const Visit & v) {
 
     // 7-9: wo + deferred 4-tap conv + fused vraw_ save + residual
     run_vmv<VB>("v_wo", wo_plan);
+    if (link_) xchg("vx_wo", vo_, (size_t) VB * D);
     P("v_conv_att", (k_vconv_res<VB>(q_, vo_, L.post_conv.f32(), hist_[v.slot] + (size_t) 2 * kvw * 3, vxa_, vxb_,
                                      vraw_slot + 2 * kvw, vntok_, hc, v.push >= 0)));
 
@@ -2158,6 +2159,7 @@ void FastEngine::vvisit(const Visit & v) {
             P("v_down", stage_tabs ? k_vdown_fp<T, VB, true>(q_, da) : k_vdown_fp<T, VB, false>(q_, da));
         });
     }
+    if (link_) xchg("vx_down", vo_, (size_t) VB * D);
     P("v_conv_ffn", (k_vconv_res<VB>(q_, vo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, vxb_, vxa_,
                                      vraw_slot + 2 * kvw + D, vntok_, hc, false)));
 }
@@ -2165,6 +2167,7 @@ void FastEngine::vvisit(const Visit & v) {
 template <int VB>
 void FastEngine::vrecord() {
     vjob_next_ = 0;
+    xn_ = 0;
     const Hparams & h = hp_;
     const bool run = !vjobs_only_;
     if (run) P("v_embed", (k_vembed<VB>(q_, m_.tok_embd, vtok_, m_.tok_norm.f32(), vxa_, h.eps)));
@@ -2179,6 +2182,7 @@ void FastEngine::vrecord() {
         if (run && (int) i + 1 == sch.prelude_end) P("v_prelude", q_.memcpy(vprelude_, vxa_, (size_t) VB * D * sizeof(float)));
     }
     const W & o = m_.output;
+    if (!o.ok()) return;  // tensor parallel: the LM head is on shard 0
     const std::vector<VMvGroup> head = plan_vmv({VMvJob{wref(o), o.ktype, (int) o.ne[0], h.n_vocab, 0, 1 << 30, vf_, vf_, D,
                                                         vlogits_, (size_t) h.n_vocab, h.softcap}});
     if (!run) return;

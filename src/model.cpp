@@ -14,10 +14,9 @@ namespace {
 
 // host = true: the tensor lives in pinned host memory (USM host allocation) that the GPU reads over PCIe and
 // the CPU can read directly: expert offloading. `total` counts device bytes only, `host_total` the rest.
-W load_impl(sycl::queue & q, const GgufFile & f, const std::string & name, bool required, uint64_t & total,
+W load_impl(sycl::queue & q, const GgufTensor * t, const std::string & name, bool required, uint64_t & total,
        std::vector<void *> & allocs, bool repack, bool host, uint64_t * host_total) {
     W w;
-    const GgufTensor * t = f.tensor(name);
     if (!t) {
         if (required) throw std::runtime_error("model is missing tensor " + name);
         return w;
@@ -272,10 +271,21 @@ void release_later(sycl::queue & q, const GgufFile & f, const uint8_t * p, size_
     if ((g_release_bytes += n) >= (1ull << 30)) release_now(q, f);
 }
 
+// shard: load this shard's slice of the tensor (full: the unsliced hyperparameters)
 W load(sycl::queue & q, const GgufFile & f, const std::string & name, bool required, uint64_t & total,
-       std::vector<void *> & allocs, bool repack, bool host = false, uint64_t * host_total = nullptr) {
-    W w = load_impl(q, f, name, required, total, allocs, repack, host, host_total);
-    if (const GgufTensor * t = f.tensor(name)) release_later(q, f, t->data, t->n_bytes);
+       std::vector<void *> & allocs, bool repack, bool host = false, uint64_t * host_total = nullptr,
+       const Hparams * full = nullptr, Shard shard = {}) {
+    const GgufTensor * t = f.tensor(name);
+    std::vector<uint8_t> buf;
+    GgufTensor part;
+    const GgufTensor * src = t;
+    if (t && shard.on() && full) {
+        part = shard_tensor(*t, *full, shard, buf);
+        src = &part;
+    }
+    W w = load_impl(q, src, name, required, total, allocs, repack, host, host_total);
+    if (!buf.empty()) q.wait();  // the upload reads buf
+    if (t) release_later(q, f, t->data, t->n_bytes);
     return w;
 }
 
@@ -321,9 +331,109 @@ Schedule make_schedule_impl(const Hparams & h) {
     return s;
 }
 
+
+// How a shard slices one tensor: a list of row ranges per matrix (ne[1] rows, for every ne[2] x ne[3] matrix), or
+// one range of input columns (ne[0]) in every row. kind NONE: replicated.
+struct SlicePlan {
+    enum Kind { NONE, ROWS, COLS } kind = NONE;
+    std::vector<std::pair<int64_t, int64_t>> rows;  // (first, count)
+    int64_t c0 = 0, nc = 0;
+};
+
+SlicePlan slice_plan(const GgufTensor & t, const Hparams & h, Shard s) {
+    SlicePlan p;
+    if (!s.on() || t.name.rfind("blk.", 0) != 0) return p;
+    const size_t dot = t.name.find('.', 4);
+    const std::string b = t.name.substr(dot + 1);
+    auto part = [&](int n, const char * what) {
+        if (n % s.count) throw std::runtime_error(std::string("tensor parallel: ") + what + " does not split " + std::to_string(s.count) + " ways");
+        return n / s.count;
+    };
+    const int qh = part(h.n_head, "the query heads"), kh = part(h.n_head_kv, "the KV heads"), fh = part(h.n_ff, "the expert width");
+    const int HDim = h.head_dim;
+    auto rows = [&](int64_t per) {
+        p.kind = SlicePlan::ROWS;
+        p.rows = {{s.index * per, per}};
+    };
+    if (b == "attn_q.weight" || b == "attn_gate.weight") rows((int64_t) qh * HDim);
+    else if (b == "attn_q_clip.weight" || b == "attn_rel_clip.weight" || b == "attn_sink_proj.weight") rows(qh);
+    else if (b == "attn_rel.weight") rows((int64_t) qh * h.n_rel);
+    else if (b == "attn_k.weight" || b == "attn_v.weight" || b == "attn_k_conv.weight" || b == "attn_v_conv.weight") rows((int64_t) kh * HDim);
+    else if (b == "attn_k_conv_proj.weight" || b == "attn_v_conv_proj.weight") rows((int64_t) kh * h.n_conv);
+    else if (b == "ffn_gate_up_exps.weight") {
+        p.kind = SlicePlan::ROWS;
+        p.rows = {{(int64_t) s.index * fh, fh}, {(int64_t) h.n_ff + s.index * fh, fh}};  // gate rows, then up rows
+    } else if (b == "attn_output.weight") {
+        p.kind = SlicePlan::COLS;
+        p.c0 = (int64_t) s.index * qh * HDim;
+        p.nc = (int64_t) qh * HDim;
+    } else if (b == "ffn_down_exps.weight") {
+        p.kind = SlicePlan::COLS;
+        p.c0 = (int64_t) s.index * fh;
+        p.nc = fh;
+    }
+    if (p.kind == SlicePlan::ROWS) {
+        int64_t n = 0;
+        for (auto & r : p.rows) n += r.second;
+        if (n * s.count != t.ne[1]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
+    }
+    if (p.kind == SlicePlan::COLS) {
+        const TypeInfo * ti = type_info(t.type);
+        if (!ti) throw std::runtime_error("tensor parallel: unknown format of " + t.name);
+        if (p.nc * s.count != t.ne[0]) throw std::runtime_error("tensor parallel: unexpected shape of " + t.name);
+        if (p.c0 % ti->block_elems || p.nc % ti->block_elems)
+            throw std::runtime_error("tensor parallel: " + t.name + " (" + ti->name + ", blocks of " + std::to_string(ti->block_elems) +
+                                     ") cannot be split at column " + std::to_string(p.nc));
+    }
+    return p;
+}
+
+uint64_t row_bytes_of(const GgufTensor & t) {
+    const TypeInfo * ti = type_info(t.type);
+    if (!ti) throw std::runtime_error("unknown format of " + t.name);
+    return (uint64_t) (t.ne[0] / ti->block_elems) * ti->block_bytes;
+}
+
+// bytes of a shard's slice
+uint64_t shard_bytes(const GgufTensor & t, const Hparams & h, Shard s) {
+    const SlicePlan p = slice_plan(t, h, s);
+    if (p.kind == SlicePlan::NONE) return t.n_bytes;
+    return t.n_bytes / s.count;  // every slice is an equal share of rows or of every row's blocks
+}
 }  // namespace
 
 Schedule make_schedule(const Hparams & h) { return make_schedule_impl(h); }
+
+GgufTensor shard_tensor(const GgufTensor & t, const Hparams & h, Shard s, std::vector<uint8_t> & buf) {
+    buf.clear();
+    const SlicePlan p = slice_plan(t, h, s);
+    if (p.kind == SlicePlan::NONE) return t;
+    const uint64_t rb = row_bytes_of(t);
+    const int64_t nmat = t.ne[2] * t.ne[3];
+    GgufTensor o = t;
+    if (p.kind == SlicePlan::ROWS) {
+        int64_t nr = 0;
+        for (auto & r : p.rows) nr += r.second;
+        buf.resize((size_t) (nmat * nr) * rb);
+        uint8_t * d = buf.data();
+        for (int64_t m = 0; m < nmat; ++m)
+            for (auto & [r0, cnt] : p.rows) {
+                std::memcpy(d, t.data + (size_t) (m * t.ne[1] + r0) * rb, (size_t) cnt * rb);
+                d += (size_t) cnt * rb;
+            }
+        o.ne[1] = nr;
+    } else {
+        const TypeInfo * ti = type_info(t.type);
+        const size_t off = (size_t) (p.c0 / ti->block_elems) * ti->block_bytes, ob = (size_t) (p.nc / ti->block_elems) * ti->block_bytes;
+        const int64_t R = t.ne[1] * nmat;
+        buf.resize((size_t) R * ob);
+        for (int64_t r = 0; r < R; ++r) std::memcpy(buf.data() + (size_t) r * ob, t.data + (size_t) r * rb + off, ob);
+        o.ne[0] = p.nc;
+    }
+    o.n_bytes = buf.size();
+    o.data = buf.data();
+    return o;
+}
 
 void Model::check_fits(sycl::queue & q, uint64_t need, const std::string & what) {
     const DeviceInfo d = describe(q.get_device());
@@ -337,7 +447,7 @@ void Model::check_fits(sycl::queue & q, uint64_t need, const std::string & what)
     }
 }
 
-Model::Model(sycl::queue & q, const GgufFile & f, bool repack) : q_(q) {
+Model::Model(sycl::queue & q, const GgufFile & f, bool repack, Shard sh) : shard(sh), q_(q) {
     const std::string a = f.get("general.architecture").s + ".";
     auto gi = [&](const std::string & k) { return (int) f.get(a + k).as_int(); };
     auto gf = [&](const std::string & k) { return (float) f.get(a + k).as_float(); };
@@ -373,6 +483,17 @@ Model::Model(sycl::queue & q, const GgufFile & f, bool repack) : q_(q) {
     for (const auto & v : f.get(a + "attention.sliding_window_pattern").arr) hp.is_swa.push_back(v.b);
     if (hp.n_conv != 4) throw std::runtime_error("engine assumes 4 convolution taps");
     if (hp.head_dim != 128) throw std::runtime_error("engine assumes head dim 128");
+    full = hp;
+    if (shard.on()) {
+        if (shard.index < 0 || shard.index >= shard.count) throw std::runtime_error("tensor parallel: bad shard index");
+        if (hp.n_head % shard.count || hp.n_head_kv % shard.count || hp.n_ff % shard.count)
+            throw std::runtime_error("tensor parallel: the model does not split " + std::to_string(shard.count) + " ways");
+        hp.n_head /= shard.count;
+        hp.n_head_kv /= shard.count;
+        hp.n_ff /= shard.count;
+        if (getenv("INK_OFFLOAD") && std::string(getenv("INK_OFFLOAD")) != "none" && *getenv("INK_OFFLOAD"))
+            throw std::runtime_error("tensor parallel: expert offloading is not supported");
+    }
 
     // Expert offloading (INK_OFFLOAD): the routed experts of chosen layers stay in pinned system RAM. "once" =
     // the layers outside the loop core, which run once per token (the core's run n_pass times): half the expert
@@ -401,7 +522,10 @@ Model::Model(sycl::queue & q, const GgufFile & f, bool repack) : q_(q) {
         return (bool) off[std::stoi(n.substr(4))];
     };
     uint64_t weights = 0, host_need = 0;
-    for (const auto & t : f.tensors()) (is_off(t.name) ? host_need : weights) += t.n_bytes;
+    for (const auto & t : f.tensors()) {
+        if (shard.index > 0 && t.name == "output.weight") continue;  // the LM head lives on shard 0
+        (is_off(t.name) ? host_need : weights) += shard.on() ? shard_bytes(t, full, shard) : t.n_bytes;
+    }
     check_fits(q_, weights, "the weights");
     if (host_need) {
         // pinned memory cannot be swapped: refuse rather than push the machine into swap (keep 4 GiB spare)
@@ -420,13 +544,18 @@ Model::Model(sycl::queue & q, const GgufFile & f, bool repack) : q_(q) {
 
     g_release_on = host_need > 0 || q_.get_device().get_info<sycl::info::device::host_unified_memory>();
     auto L = [&](const std::string & n, bool req = true) {
-        return load(q_, f, n, req, weight_bytes, allocs_, repack, is_off(n), &host_bytes);
+        return load(q_, f, n, req, weight_bytes, allocs_, repack, is_off(n), &host_bytes, &full, shard);
     };
     // the embedding is read one row at a time by its file format (decode32), never by a matrix kernel: keep the
     // file layout (repacking a Q8_0 embedding, as in UD-Q4_K_XL, made every embedding row garbage)
     tok_embd = load(q_, f, "token_embd.weight", true, weight_bytes, allocs_, false);
     tok_norm = L("token_embd_norm.weight");
-    output = L("output.weight");
+    if (shard.index == 0) {
+        output = L("output.weight");
+    } else if (const GgufTensor * t = f.tensor("output.weight")) {  // shape only: no LM head on this shard
+        for (int i = 0; i < 4; ++i) output.ne[i] = t->ne[i];
+        output.type = output.ktype = t->type;
+    }
     output_norm = L("output_norm.weight");
     output_res_query = L("output_res_query.weight");
     layers.resize(hp.n_layer);

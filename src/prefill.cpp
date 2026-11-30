@@ -671,7 +671,9 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             }
         }));
         // convolution history of K and V: the chunk's last 3 raw inputs (K at channel 0, V at kvw)
-        bhist("b_qkv", bproj_ + 3072, PJ, v.slot, 0, 2 * kvw, n);
+        // K and V raw inputs (separate runs: with tensor parallel a shard's K channels end before V's offset)
+        bhist("b_qkv", bproj_ + 3072, PJ, v.slot, 0, kvw, n);
+        bhist("b_qkv", bproj_ + 4096, PJ, v.slot, kvw, kvw, n);
     }
 
     // attention: flash attention over blocks of QB query tokens; the KV head's query heads share each K/V tile
@@ -1001,6 +1003,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
 
     // output projection, its convolution across time, residual
     run_bmm("b_wo", {bjob(L.wo, batt_, (size_t) nh * HD, bo_, D)}, n);
+    if (link_) xchg("bx_wo", bo_, (size_t) n * D);
     P("b_conv", k_bconv_res(q_, bo_, L.post_conv.f32(), hist_[v.slot] + (size_t) 2 * kvw * 3, bxa_, bxb_, v.push >= 0, n));
     bhist("b_conv", bo_, D, v.slot, 2 * kvw, D, n);
 
@@ -1123,6 +1126,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             P("b_down", k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
                                                                          L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg));
         });
+        if (link_) xchg("bx_down", bo_, (size_t) n * D);
         P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
         bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
         return;
@@ -1219,6 +1223,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             }));
         });
     }
+    if (link_) xchg("bx_down", bo_, (size_t) n * D);
     P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
     bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
 }
@@ -1298,6 +1303,7 @@ const std::vector<float> & FastEngine::verify_prefill(const std::vector<int> & t
     ensure_vraw();
     verify_ = true;
     vn_ = n;
+    xn_ = 0;
     // INK_VERIFY_XMX=0 tries the non-XMX kernels for the batch (measured: slower, 168 ms for 1 token)
     const bool xmx_saved = use_xmx;
     static const bool vx = !getenv("INK_VERIFY_XMX") || std::string(getenv("INK_VERIFY_XMX")) != "0";
@@ -1330,7 +1336,8 @@ const std::vector<float> & FastEngine::verify_prefill(const std::vector<int> & t
             P("b_out", k_bmix(q_, a, 1));
         }
         if (tgt_feats_) P("b_tap", q_.memcpy(tgt_feats_ + (size_t) 3 * tap_cap_ * D, bf_, (size_t) n * D * sizeof(float)));
-        for (int r = 0; r < n; ++r) run_bmm("b_head", {bjob(m_.output, bf_ + (size_t) r * D, D, vlogits_ + (size_t) r * h.n_vocab, 0)}, 1);
+        if (m_.output.ok())
+            for (int r = 0; r < n; ++r) run_bmm("b_head", {bjob(m_.output, bf_ + (size_t) r * D, D, vlogits_ + (size_t) r * h.n_vocab, 0)}, 1);
     } catch (...) {
         verify_ = false;
         use_xmx = xmx_saved;
@@ -1339,6 +1346,10 @@ const std::vector<float> & FastEngine::verify_prefill(const std::vector<int> & t
     verify_ = false;
     use_xmx = xmx_saved;
     reload_cache();
+    if (!m_.output.ok()) {  // tensor parallel: no logits on this shard
+        vlogits_host_.clear();
+        return vlogits_host_;
+    }
     vlogits_host_.resize((size_t) n * h.n_vocab);
     q_.memcpy(vlogits_host_.data(), vlogits_, vlogits_host_.size() * sizeof(float)).wait();
     if (h.softcap > 0.0f)
@@ -1372,6 +1383,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     if (tokens.empty()) throw std::runtime_error("prefill: no tokens");
     if (pos0 + (int) tokens.size() > n_ctx_) throw std::runtime_error("prefill: context is full");
     const Hparams & h = hp_;
+    xn_ = 0;
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);
         const int p0 = pos0 + (int) c0;
@@ -1406,8 +1418,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
             if (c0 + n == tokens.size()) {
                 P("b_out_last", q_.memcpy(f_, tgt_feats_ + ((size_t) 3 * tap_cap_ + (size_t) (n - 1)) * D, D * sizeof(float)));
                 const W & o = m_.output;
-                BJob j = bjob(o, f_, D, logits_dev_, 0);
-                run_bmm("b_head", {j}, 1);
+                if (o.ok()) run_bmm("b_head", {bjob(o, f_, D, logits_dev_, 0)}, 1);
             }
         } else if (c0 + n == tokens.size()) {
             // logits for the chunk's last token only: the output mix over its blocks, norm, LM head
@@ -1423,12 +1434,12 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
             a.normw[0] = m_.output_norm.f32();
             P("b_out", k_bmix(q_, a, 1));
             const W & o = m_.output;
-            BJob j = bjob(o, f_, D, logits_dev_, 0);
-            run_bmm("b_head", {j}, 1);
+            if (o.ok()) run_bmm("b_head", {bjob(o, f_, D, logits_dev_, 0)}, 1);
         }
     }
     logits_.resize(h.n_vocab);
-    q_.memcpy(logits_.data(), logits_dev_, h.n_vocab * sizeof(float)).wait();
+    if (m_.output.ok()) q_.memcpy(logits_.data(), logits_dev_, h.n_vocab * sizeof(float)).wait();
+    else q_.wait();  // tensor parallel: no logits on this shard
     if (h.softcap > 0.0f)
         for (float & v : logits_) v = h.softcap * std::tanh(v / h.softcap);
     reload_cache();

@@ -511,6 +511,8 @@ struct ProjConvArgs {
     const float * res;
     float * out;
     bool drop = false;
+    float * part = nullptr;  // tensor parallel: write the projection (D) here and stop (no convolution, no residual)
+    float * part2 = nullptr;  // tensor parallel: and here (where the other shard reads it)
 };
 
 template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const ProjConvArgs a) {
@@ -535,7 +537,10 @@ template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const
                 }
             }
             y = sycl::reduce_over_group(sg, y, sycl::plus<float>());
-            if (lane == 0) {
+            if (lane == 0 && a.part) {
+                a.part[i] = y;
+                if (a.part2) a.part2[i] = y;
+            } else if (lane == 0) {
                 float * h = a.hist + (size_t) i * 3;
                 const float xx[4] = {h[0], h[1], h[2], y};
                 float cv = 0.0f;
@@ -571,6 +576,11 @@ template <uint32_t T, bool STAGE> sycl::event k_down8(sycl::queue & q, const Pro
             if (k == 0 && lane == 0) {
                 float yy = 0.0f;
                 for (int j = 0; j < 8; ++j) yy += part[s + j];
+                if (a.part) {
+                    a.part[i] = yy;
+                    if (a.part2) a.part2[i] = yy;
+                    return;
+                }
                 float * h = a.hist + (size_t) i * 3;
                 const float xx[4] = {h[0], h[1], h[2], yy};
                 float cv = 0.0f;
@@ -734,7 +744,11 @@ template <uint32_t T> sycl::event k_down_q8(sycl::queue & q, const DownQ8Args a8
         }
         for (int r = 0; r < RD; ++r) {
             const float yy = sycl::reduce_over_group(sg, y[r], sycl::plus<float>());
-            if (lane == r) {
+            if (lane == r && a.part) {
+                a.part[i0 + r] = yy;
+                if (a.part2) a.part2[i0 + r] = yy;
+            }
+            else if (lane == r) {
                 const int i = i0 + r;
                 float * h = a.hist + (size_t) i * 3;
                 const float xx[4] = {h[0], h[1], h[2], yy};
@@ -1698,10 +1712,13 @@ void FastEngine::visit(const Visit & v) {
         a.res = xa_;
         a.out = xb_;
         a.drop = v.push >= 0;
+        a.part = link_ ? xbuf_ : nullptr;
+        a.part2 = xpart2();
         dispatch_type(L.wo.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             P(profile ? tlabel("wo", T) : "wo", stage_tabs ? k_proj_conv<T, true>(q_, a) : k_proj_conv<T, false>(q_, a));
         });
+        if (link_) xconv_res("x_wo", a.conv, a.hist, xa_, xb_, a.drop);
     }
 
     // 10: FFN input: depth mix (blocks + this visit's new block), loop control, norm
@@ -1747,6 +1764,18 @@ void FastEngine::visit(const Visit & v) {
     // 11: router on the GPU
     run_mv("router", router_plan);
     P("router", k_topk(q_, router_logits_, L.probs_b.ok() ? L.probs_b.f32() : nullptr, h.n_expert, h.n_used, h.w_scale, ids_, wts_));
+    static const bool ids_dbg = getenv("INK_SYNC_DEBUG") != nullptr;
+    if (ids_dbg && graphs_.empty() && !rec_) {  // developer aid (INK_SYNC_DEBUG): the chosen experts must be valid
+        int32_t id[16];
+        float xs[4], lg[4];
+        q_.memcpy(id, ids_, h.n_used * sizeof(int32_t)).wait();
+        q_.memcpy(xs, xa_, sizeof xs).wait();
+        q_.memcpy(lg, router_logits_, sizeof lg).wait();
+        bool bad = false;
+        for (int k = 0; k < h.n_used; ++k) bad |= id[k] < 0 || id[k] >= h.n_expert;
+        std::fprintf(stderr, "[shard %d] slot %d ids %d %d %d.. x %g %g logits %g %g%s\n", m_.shard.index, v.slot, id[0], id[1], id[2],
+                     xs[0], xs[1], lg[0], lg[1], bad ? "  <-- INVALID" : "");
+    }
 
     // 12 (offloaded layer): the chosen experts on the CPU. The FFN input and the routing go to pinned memory, the
     // decode graph ends a segment here, the CPU writes the expert sum to hy_, then the convolution and residual.
@@ -1822,6 +1851,8 @@ void FastEngine::visit(const Visit & v) {
         a.hist = hist_[v.slot] + (size_t) (2 * kvw + D) * 3;
         a.res = xb_;
         a.out = xa_;
+        a.part = link_ ? xbuf_ : nullptr;
+        a.part2 = xpart2();
         dispatch_type(L.down.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             const char * lab = profile ? tlabel("down", T) : "down";
@@ -1835,6 +1866,7 @@ void FastEngine::visit(const Visit & v) {
             if (a.nu == 8) P(lab, stage_tabs ? k_down8<T, true>(q_, a) : k_down8<T, false>(q_, a));
             else P(lab, stage_tabs ? k_proj_conv<T, true>(q_, a) : k_proj_conv<T, false>(q_, a));
         });
+        if (link_) xconv_res("x_down", a.conv, a.hist, a.res, a.out, false);  // tensor parallel: the exchange, conv, residual
     }
 }
 
@@ -1843,6 +1875,7 @@ void FastEngine::visit(const Visit & v) {
 
 void FastEngine::record() {
     job_next_ = 0;
+    xn_ = 0;  // tensor parallel: every operation starts its exchanges at ping-pong half 0
     const Hparams & h = hp_;
     const bool run = !jobs_only_;
     if (run) {  // embedding row, RMS norm with token_embd_norm
@@ -1889,6 +1922,7 @@ void FastEngine::record() {
     }
     // output: depth mix with the final blocks, norm, LM head with softcap
     const W & o = m_.output;
+    if (!o.ok()) return;  // tensor parallel: the LM head is on shard 0
     const std::vector<MvGroup> head = plan_mv({MvJob{wref(o), o.ktype, (int) o.ne[0], (int) o.ne[1], 0, 1 << 30, f_, f_, logits_dev_, h.softcap}});
     if (!run) return;
     MixArgs a;
@@ -1942,6 +1976,23 @@ void FastEngine::run_step(int token, int pos) {
     if (pos >= n_ctx_) throw std::runtime_error("context is full");
     q_.memcpy(token_, &token, sizeof(int32_t));
     q_.memcpy(pos_, &pos, sizeof(int32_t));
+    if (!graphs_.empty() && xseg_) {  // tensor parallel: each segment after the other card's previous one
+        const int me = m_.shard.index, ot = 1 - me;
+        for (size_t i = 0; i < graphs_.size(); ++i) {
+            sycl::event e;
+            if (i == 0) {
+                e = q_.ext_oneapi_graph(*graphs_[i]);
+            } else {
+                const sycl::event peer = link_->take(ot, mb_n_++);
+                e = q_.submit([&](sycl::handler & h) {
+                    h.depends_on(peer);
+                    h.ext_oneapi_graph(*graphs_[i]);
+                });
+            }
+            if (i + 1 < graphs_.size()) link_->put(me, mb_n_, e);  // the segment ends with this card's copy
+        }
+        return;
+    }
     if (!graphs_.empty()) {
         static const bool tm = getenv("INK_CPU_TIME") != nullptr;  // developer aid: GPU vs CPU time per token
         using clk = std::chrono::steady_clock;
@@ -1978,6 +2029,7 @@ void FastEngine::run_step(int token, int pos) {
 
 const std::vector<float> & FastEngine::step(int token, int pos) {
     run_step(token, pos);
+    if (!m_.output.ok()) throw std::runtime_error("step: no LM head on this shard (use run_only)");
     logits_.resize(hp_.n_vocab);
     q_.memcpy(logits_.data(), logits_dev_, hp_.n_vocab * sizeof(float)).wait();
     collect_profile();
@@ -2080,6 +2132,14 @@ bool FastEngine::is_swa_slot(int sl) const {
 }
 
 void FastEngine::P(const char * label, sycl::event e) {
+    // INK_SYNC_DEBUG=1 (developer aid, direct submission only): wait for every kernel, naming it first, so a kernel
+    // that faults or hangs is the last one printed
+    static const bool sync_dbg = getenv("INK_SYNC_DEBUG") != nullptr;
+    if (sync_dbg && graphs_.empty() && !rec_) {
+        std::fprintf(stderr, "[shard %d] %s\n", m_.shard.index, label);
+        e.wait_and_throw();
+    }
+    last_ev_ = e;
     if (profile) prof_events_.emplace_back(label, std::move(e));
 }
 
@@ -2109,6 +2169,135 @@ void FastEngine::print_profile() const {
     std::vector<std::pair<std::string, double>> v = prof_ms_;
     std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second > b.second; });
     for (const auto & [l, ms] : v) std::printf("  %-10s %7.3f ms  %5.1f%%\n", l.c_str(), ms / std::max(1, prof_tokens_), 100.0 * ms / total);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// tensor parallel (tp.h)
+
+void FastEngine::set_link(TpLink * link, bool use_graph) {
+    if (link && !m_.shard.on()) throw std::runtime_error("tensor parallel: the model is not sharded");
+    if (link && cpu_) throw std::runtime_error("tensor parallel: not with expert offloading");
+    link_ = link;
+    if (!link) return;
+    if (!xbuf_) {
+        xbuf_ = dev<float>(D);
+        q_.wait();
+    }
+    xn_ = mb_n_ = 0;
+    graphs_.clear();
+    for (auto & g : vgraphs_) g.reset();
+    vuse_graph_ = false;  // verify: direct submission (its graphs are not split at the exchanges yet)
+    xseg_ = use_graph && link->mode == TpLink::EVENT;
+    if (xseg_) {
+        build_graph();
+        xseg_ = !graphs_.empty();
+    }
+}
+
+void FastEngine::xchg(const char * label, float * buf, size_t n) {
+    TpLink & L = *link_;
+    const int me = m_.shard.index, ot = 1 - me;
+    if (n > L.max_floats) throw std::runtime_error("tensor parallel: exchange bigger than the link's buffers");
+    const int pp = (int) (xn_++ & 1);
+    const float * other = L.rd[me][pp];
+    const bool first = me == 0;
+    auto add = [=](sycl::handler & h) {
+        h.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+            const float o = other[i];
+            buf[i] = first ? buf[i] + o : o + buf[i];  // p0 + p1 on both shards
+        });
+    };
+    if (L.mode == TpLink::HOST) {
+        P(label, q_.memcpy(L.wr[me][pp], buf, n * sizeof(float)));
+        q_.wait();
+        L.bar->arrive_and_wait();
+        P(label, q_.submit(add));
+        return;
+    }
+    sycl::event copy = q_.memcpy(L.wr[me][pp], buf, n * sizeof(float));
+    P(label, copy);
+    if (rec_) {
+        // recording the decode graph: this segment ends with the copy; the next starts with the add, and run_step
+        // launches it after the other card's copy
+        rec_->end_recording(q_);
+        graphs_.push_back(std::make_unique<ExecGraph>(rec_->finalize()));
+        cpu_seq_.push_back(-1);
+        seg_cache_.push_back(0);
+        rec_ = std::make_unique<ModGraph>(q_.get_context(), q_.get_device());
+        rec_->begin_recording(q_);
+        P(label, q_.submit(add));
+        return;
+    }
+    L.put(me, mb_n_, copy);
+    const sycl::event peer = L.take(ot, mb_n_);
+    ++mb_n_;
+    P(label, q_.submit([&](sycl::handler & h) {
+        h.depends_on(peer);
+        add(h);
+    }));
+}
+
+// Decode exchanges, fused: the producing kernel (wo, the expert down) wrote this shard's partial to xbuf_ and, in
+// event mode, straight to where the other shard reads it (xpart2); the kernel after the exchange adds the other's
+// partial inside the convolution and residual. Two kernels fewer per exchange than xchg + conv.
+float * FastEngine::xpart2() const {
+    if (!link_ || link_->mode != TpLink::EVENT) return nullptr;
+    return link_->wr[m_.shard.index][xn_ & 1];
+}
+
+void FastEngine::xconv_res(const char * label, const float * conv, float * hist, const float * res, float * out, bool drop) {
+    TpLink & L = *link_;
+    const int me = m_.shard.index, ot = 1 - me;
+    const int pp = (int) (xn_++ & 1);
+    const float * other = L.rd[me][pp], * y = xbuf_;
+    const bool first = me == 0;
+    auto kern = [=](sycl::handler & h) {
+        h.parallel_for(sycl::range<1>(D), [=](sycl::id<1> id) {
+            const int i = (int) id[0];
+            float * hh = hist + (size_t) i * 3;
+            const float yy = first ? y[i] + other[i] : other[i] + y[i];  // p0 + p1 on both shards
+            const float xx[4] = {hh[0], hh[1], hh[2], yy};
+            float cv = 0.0f;
+            for (int j = 0; j < 4; ++j) cv += conv[j + 4 * i] * xx[j];
+            hh[0] = xx[1];
+            hh[1] = xx[2];
+            hh[2] = xx[3];
+            out[i] = (drop ? 0.0f : res[i]) + (yy + cv) * 0.44721359549995793f;  // 1/sqrt(5)
+        });
+    };
+    if (L.mode == TpLink::HOST) {
+        P(label, q_.memcpy(L.wr[me][pp], xbuf_, D * sizeof(float)));
+        q_.wait();
+        L.bar->arrive_and_wait();
+        P(label, q_.submit(kern));
+        return;
+    }
+    if (rec_) {  // recording the decode graph: the segment ends with the producing kernel
+        rec_->end_recording(q_);
+        graphs_.push_back(std::make_unique<ExecGraph>(rec_->finalize()));
+        cpu_seq_.push_back(-1);
+        seg_cache_.push_back(0);
+        rec_ = std::make_unique<ModGraph>(q_.get_context(), q_.get_device());
+        rec_->begin_recording(q_);
+        P(label, q_.submit(kern));
+        return;
+    }
+    L.put(me, mb_n_, last_ev_);
+    const sycl::event peer = L.take(ot, mb_n_);
+    ++mb_n_;
+    P(label, q_.submit([&](sycl::handler & h) {
+        h.depends_on(peer);
+        kern(h);
+    }));
+}
+
+void FastEngine::verify_only(const std::vector<int> & tokens, int pos0) {
+    if (can_fast_verify((int) tokens.size())) {
+        run_fast_verify(tokens, pos0);
+        q_.wait();
+    } else {
+        verify_prefill(tokens, pos0);
+    }
 }
 
 }  // namespace ink

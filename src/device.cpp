@@ -1,22 +1,73 @@
 #include "device.h"
 
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+// the two Level Zero calls the engine makes directly (no Level Zero headers needed: the C ABI is stable)
+extern "C" {
+struct ink_ze_host_mem_alloc_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0x16
+    const void * pNext;
+    uint32_t flags;
+};
+int zeMemAllocHost(ze_context_handle_t ctx, const ink_ze_host_mem_alloc_desc * desc, size_t size, size_t alignment, void ** pptr);
+int zeMemFree(ze_context_handle_t ctx, void * ptr);
+}
+
 namespace ink {
 
-sycl::queue make_queue(bool profiling) {
+void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags) {
+    const ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx);
+    const ink_ze_host_mem_alloc_desc desc{0x16, nullptr, flags};
+    void * p = nullptr;
+    const int r = zeMemAllocHost(zc, &desc, bytes, 64, &p);
+    if (r != 0 || !p) throw std::runtime_error("zeMemAllocHost failed (" + std::to_string(r) + ")");
+    return p;
+}
+
+void host_free_raw(const sycl::context & ctx, void * p) {
+    if (p) zeMemFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
+}
+
+std::vector<sycl::device> level_zero_gpus() {
     // must be set before the runtime initialises Level Zero
     setenv("ZES_ENABLE_SYSMAN", "1", 0);
-
-    // ARCANGEL_DEVICE=n picks the n-th Level Zero GPU; otherwise the one with the most memory (skips an
-    // integrated GPU, and picks the Arc card on machines with several).
     std::vector<sycl::device> gpus;
     for (const auto & dev : sycl::device::get_devices(sycl::info::device_type::gpu))
         if (dev.get_backend() == sycl::backend::ext_oneapi_level_zero) gpus.push_back(dev);
     if (gpus.empty()) throw std::runtime_error("no Level Zero GPU found (is intel-compute-runtime installed?)");
+    return gpus;
+}
+
+std::vector<int> tp_pick_devices() {
+    const std::vector<sycl::device> gpus = level_zero_gpus();
+    if (gpus.size() < 2)
+        throw std::runtime_error("tensor parallel needs two GPUs, Level Zero lists " + std::to_string(gpus.size()) +
+                                 " (ARCANGEL_TP_DEVS=0,0 runs both halves on one card, a test mode)");
+    std::vector<int> order(gpus.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    auto mem = [&](int i) { return gpus[i].get_info<sycl::info::device::global_mem_size>(); };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mem(a) > mem(b); });
+    const std::string name = gpus[order[0]].get_info<sycl::info::device::name>();
+    for (size_t k = 1; k < order.size(); ++k)
+        if (gpus[order[k]].get_info<sycl::info::device::name>() == name) return {order[0], order[k]};
+    return {order[0], order[1]};
+}
+
+sycl::queue make_queue_in(const sycl::context & ctx, const sycl::device & dev, bool profiling) {
+    if (profiling) return sycl::queue(ctx, dev, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+    return sycl::queue(ctx, dev, sycl::property::queue::in_order{});
+}
+
+sycl::queue make_queue(bool profiling) {
+    // ARCANGEL_DEVICE=n picks the n-th Level Zero GPU; otherwise the one with the most memory (skips an
+    // integrated GPU, and picks the Arc card on machines with several).
+    const std::vector<sycl::device> gpus = level_zero_gpus();
     size_t pick = 0;
     if (const char * e = getenv("ARCANGEL_DEVICE")) {
         pick = (size_t) atoi(e);
