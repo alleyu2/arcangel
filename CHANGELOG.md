@@ -11,6 +11,18 @@ ArcAngel has two release channels:
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **Two cards (experimental)**: `ARCANGEL_TP=2` splits the model across two Xe2 cards (tensor parallel), and the
+  installer offers it with two of the same card (`--setup dual`; on two B580s, UD-Q4_K_XL with a 192k context).
+  Checked with both halves on one B580, not yet on two cards. See docs/tensor_parallel.md.
+- **Faster unpacking**: NVFP4 experts (most of every Q4 recipe) and IQ2_XXS / IQ2_XS: UD-Q2_K_XL +1.3%, the
+  UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
+- **Longer answers**: the default output limit is 32768 tokens (was 8192), in the server and the installer's
+  opencode settings.
+- Fix: the prompt path saved part of the K/V convolution history from the wrong place whenever K and V were not
+  contiguous (only with tensor parallel; single-card results were unaffected).
+
 ## v1.0.0
 
 The first stable release: everything on `main` as of 2026-11-30.
