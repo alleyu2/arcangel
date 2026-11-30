@@ -2,36 +2,52 @@
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-// the two Level Zero calls the engine makes directly (no Level Zero headers needed: the C ABI is stable)
-extern "C" {
+// the two Level Zero calls the engine makes directly, looked up at run time in the loader the SYCL runtime already
+// uses (linking -lze_loader needs the unversioned libze_loader.so, which runtime-only installs such as the Docker
+// image do not have; no Level Zero headers either: the C ABI is stable)
 struct ink_ze_host_mem_alloc_desc {
     uint32_t stype;  // ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0x16
     const void * pNext;
     uint32_t flags;
 };
-int zeMemAllocHost(ze_context_handle_t ctx, const ink_ze_host_mem_alloc_desc * desc, size_t size, size_t alignment, void ** pptr);
-int zeMemFree(ze_context_handle_t ctx, void * ptr);
+using ze_alloc_host_fn = int (*)(ze_context_handle_t, const ink_ze_host_mem_alloc_desc *, size_t, size_t, void **);
+using ze_free_fn = int (*)(ze_context_handle_t, void *);
+
+static void * ze_sym(const char * name) {
+    static void * lib = [] {
+        void * h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+        return h ? h : dlopen("libze_loader.so.1", RTLD_NOW);
+    }();
+    return lib ? dlsym(lib, name) : nullptr;
 }
 
 namespace ink {
 
 void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags) {
+    static const auto alloc = (ze_alloc_host_fn) ze_sym("zeMemAllocHost");
+    if (!alloc) return sycl::malloc_host(bytes, ctx);  // no loader symbol: ordinary pinned memory
     const ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx);
     const ink_ze_host_mem_alloc_desc desc{0x16, nullptr, flags};
     void * p = nullptr;
-    const int r = zeMemAllocHost(zc, &desc, bytes, 64, &p);
+    const int r = alloc(zc, &desc, bytes, 64, &p);
     if (r != 0 || !p) throw std::runtime_error("zeMemAllocHost failed (" + std::to_string(r) + ")");
     return p;
 }
 
 void host_free_raw(const sycl::context & ctx, void * p) {
-    if (p) zeMemFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
+    if (!p) return;
+    static const auto alloc = (ze_alloc_host_fn) ze_sym("zeMemAllocHost");
+    static const auto release = (ze_free_fn) ze_sym("zeMemFree");
+    if (!alloc || !release) sycl::free(p, ctx);  // it came from sycl::malloc_host
+    else release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
 }
 
 std::vector<sycl::device> level_zero_gpus() {

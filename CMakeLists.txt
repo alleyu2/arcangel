@@ -38,7 +38,6 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
-target_link_libraries(inkcore PUBLIC ze_loader)  # pinned uncached host memory for tensor parallel (device.cpp)
 
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
