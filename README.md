@@ -273,7 +273,7 @@ The installer adds this provider to `~/.config/opencode/opencode.json` (a backup
     "inkling-2-mini": {
       "name": "Inkling 2 Mini (ArcAngel, Q2_K_XL, 96k)",
       "tool_call": true, "reasoning": true,
-      "limit": { "context": 98304, "output": 8192 }
+      "limit": { "context": 98304, "output": 32768 }
     }
   }
 }

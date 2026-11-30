@@ -771,7 +771,7 @@ cfg.setdefault("provider", {})["arcangel"] = {
     "models": {"inkling-2-mini": {
         "name": f"Inkling 2 Mini (ArcAngel, {quant}, {ctx // 1024}k)",
         "tool_call": True, "reasoning": True,
-        "limit": {"context": ctx, "output": 8192}}},
+        "limit": {"context": ctx, "output": min(32768, ctx // 3)}}},
 }
 json.dump(cfg, open(path, "w"), indent=2)
 EOF

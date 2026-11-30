@@ -937,7 +937,7 @@ def main():
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--max-tokens", type=int, default=32768)
     # speculative decoding defaults from the environment (ARCANGEL_SPEC: copy or a DSpark GGUF; ARCANGEL_DFLASH2: the
     # drafter's folder or off), so a container's env file can set them; run.sh passes them as flags
     env_spec = os.environ.get("ARCANGEL_SPEC", "")
