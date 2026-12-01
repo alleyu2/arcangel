@@ -634,7 +634,7 @@ KL 4-10 with 0-1/8 matches - always gate on logits, not on wall time.
 What made it work, and the traps:
 
 - **Sub-group coalescing is what pays.** One lane per 32-byte group (64 values, both nibble halves)
-  measured *slower* (6.37 ms) than the float path's neighbours expect: each lane then streams 32
+  measured *slower* (6.37 ms): each lane then streams 32
   contiguous bytes, so every load instruction strides 32 B across the sub-group. Lanes taking
   consecutive 16-byte blocks (half a group: 16 values of chunk `2g`, 16 of chunk `2g+1`) make each
   load one contiguous 256-byte run and reach 5.57 ms. The `cols % 64 == 0` requirement comes from the

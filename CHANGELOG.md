@@ -32,6 +32,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   RAM over PCIe (the split calibrates itself); checks run as command-graph segments; and they feed the hot-expert
   cache's counts. B580, UD-Q4_K_XL offload: +16% prose, +39% new code, +94% rewriting a file.
   `ARCANGEL_OFFLOAD_SPEC=0` turns it off.
+- **Dense Q4_K / Q6_K layers on DP4A**: GGUFs that store the attention projections, wo or the LM head in Q4_K or
+  Q6_K (some community quants; the Unsloth UD quants use Q8_0 there and are unchanged) run those matvecs on int8
+  activations: 1.2-1.3x on those kernels, +4% decode on an Arc 140V. `INK_MVQ8` (bitmask: 1 proj, 2 wo, 4 head;
+  default 3, 0 = off) (thanks [alpha2beta](https://github.com/alpha2beta), PR #12).
 - **Longer answers**: the default output limit is 32768 tokens (was 8192), in the server and the installer's
   opencode settings.
 - Releases: the nightly pre-release and stable releases are published only after their image builds; a quick CI
