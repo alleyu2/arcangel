@@ -538,8 +538,10 @@ two exchanges per layer visit (96 per token).
   one GPU the work runs one after the other, so these say nothing about two cards' speed.
 - **Two Arc Pro B70s (a user, Arrow Lake board, no peer-to-peer):** the first exchange scheme (the GPU waits on the
   other card's event) crashed on the first request; a host-synchronised one served at 151 tok/s with speculative
-  decoding. Now one scheme for all: each card's host thread waits for its own copy, the graph segments stay; not yet
-  run on two cards.
+  decoding. Now one scheme for all: each card's host thread waits for its own copy, the graph segments stay. On the same two
+  B70s it ran clean (an hour of live use, ~784k prompt tokens, no faults): ~118-132 tok/s with speculative decoding
+  at short context, 85 tok/s over the live hour at up to 98k. Probably near one B70: the 96 exchanges a token go
+  through host memory there; a single-card baseline is still to be measured.
 - Exchange cost on one B580 (`test-link`): 3.3 us a hop between kernels on two queues, 5.3 us between graph segments.
 
 ## KV cache

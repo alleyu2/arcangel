@@ -16,14 +16,21 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+Nothing yet since v1.1.0.
+
+## v1.1.0
+
+Released 2026-12-01.
+
 - **Two cards (experimental)**: `ARCANGEL_TP=2` splits the model across two Xe2 cards (tensor parallel), and the
   installer offers it with two of the same card (`--setup dual`; on two B580s, UD-Q4_K_XL with a 192k context).
-  Checked with both halves on one B580, not yet on two cards. See docs/tensor_parallel.md.
+  Run on two Arc Pro B70s (no peer-to-peer, exchanges through host memory): ~120-130 tok/s, an hour of live use
+  with no faults. See docs/tensor_parallel.md.
 - Two cards: the device pick no longer takes an integrated GPU (its memory is the system's RAM, so it outranked any
   card; this also hit single-card machines with an iGPU enabled) (thanks [prg3](https://github.com/prg3), PR #10).
 - Two cards: one way to exchange, and no GPU waits on the other card any more (each card's host thread waits for
   its own copy). The GPU-side waits crashed on two Arc Pro B70s without
-  peer-to-peer; `ARCANGEL_TP_MODE` (event / host) is gone. Not yet run on two cards.
+  peer-to-peer; `ARCANGEL_TP_MODE` (event / host) is gone.
 - **Faster unpacking**: NVFP4 experts (most of every Q4 recipe) and IQ2_XXS / IQ2_XS: UD-Q2_K_XL +1.3%, the
   UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
 - **Speculative decoding with offloading**: copy drafting and DFlash2 now run in the offload setups too. A check runs

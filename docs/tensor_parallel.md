@@ -74,8 +74,8 @@ peer-to-peer is not mapped. A host-synchronised fallback (wait for the queue, a 
 within its noise (decode 23.0 / 22.4 / 21.3 ms: with both shards on one GPU the work runs one after the other in
 every case, so these timings do not rank them for two cards). Ruled out on the way: the classic adapter
 (`SYCL_UR_USE_LEVEL_ZERO_V2=0`) loses the device on this engine even on one card (a weight upload from file-backed
-memory faults on the copy engine), and the driver's `InOrderDuplicatedCounterStorageEnabled` key hangs. Not yet run
-on two cards.
+memory faults on the copy engine), and the driver's `InOrderDuplicatedCounterStorageEnabled` key hangs. On the two
+B70s it then ran clean: ~118-132 tok/s with speculative decoding at short context, an hour of live use with no faults.
 
 - **Tried and dropped: a kernel spinning on a flag in host memory.** On this driver (compute-runtime 26.35, xe) a
   kernel's polls of host memory did not reliably see the CPU's or the other device's writes (plain atomic loads and

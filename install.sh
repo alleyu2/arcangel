@@ -201,7 +201,7 @@ if [ -z "$setup" ]; then
       dual_ok=1
       printf '    3) Two cards   %-8s %5sk context, %s-bit cache   EXPERIMENTAL: the model split across both cards\n' \
         "$(field "$card" 15)" $(( $(field "$card" 17) / 1024 )) "$(field "$card" 16)"
-      echo   "                   (found $ndetected); faster decode and a better quant, not yet run on two cards"
+      echo   "                   (found $ndetected); a better quant and more context, run on two Pro B70s"
     fi
     read -r -p "  Which setup? [1] " pick
     case ${pick:-1} in
@@ -226,7 +226,7 @@ case $setup in
     if [ $build_only = 0 ] && [ "$ndetected" -lt 2 ]; then
       warn "--setup dual needs two ${cname}s; found ${ndetected} (the server will refuse to start with fewer than two GPUs)"
     fi
-    warn "two cards (tensor parallel) is EXPERIMENTAL: checked with both halves on one B580, not yet on two cards."
+    warn "two cards (tensor parallel) is EXPERIMENTAL: run on two Arc Pro B70s, not yet on other cards."
     warn "Please report how it runs (the server log's 'tensor parallel' line, tok/s, errors) in an issue." ;;
   *) die "--setup must be vram, offload or dual" ;;
 esac
