@@ -62,8 +62,13 @@ the same experts). Ping-pong halves keep a card that runs ahead from overwriting
   launched after the other card's previous one. Measured on the B580 (`tests/test_link.cpp`): 3.3 us per hop between
   kernels on two queues, 5.3 us between graph segments, so about 0.5 ms of a token's time. Two queues on one card
   do run at the same time, so this path is tested with both shards on one card.
-- **Host mode (`ARCANGEL_TP_MODE=host`, debugging).** Each shard waits for its queue and the two meet at a barrier.
-  No command graphs.
+- **Host mode (`ARCANGEL_TP_MODE=host`; the default on two cards without peer-to-peer).** Each shard waits for its
+  queue and the two meet at a barrier. No command graphs. First report from two cards (two Arc Pro B70 on an Arrow
+  Lake board, PR #10, 2026-12-01): xe refuses peer-to-peer between the slots (different root ports, host bridge not
+  on the kernel's P2P list), and event mode then crashed on the first request (copy / compute engine page faults on
+  both cards, CAT errors, Level Zero abort), with and without speculative decoding; host mode served fine, 151 tok/s
+  with speculative decoding. So two cards without peer-to-peer use host mode unless `ARCANGEL_TP_MODE=event`; event
+  mode stays the default with peer-to-peer and with both shards on one card (where it is tested).
 - **Tried and dropped: a kernel spinning on a flag in host memory.** On this driver (compute-runtime 26.35, xe) a
   kernel's polls of host memory did not reliably see the CPU's or the other device's writes (plain atomic loads and
   read-modify-writes each failed in some runs), and a GPU -> CPU -> GPU round trip took ~30 ms because the GPU's

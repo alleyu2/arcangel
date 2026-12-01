@@ -288,13 +288,15 @@ in [cards.tsv](cards.tsv): on two B580s, UD-Q4_K_XL with a 192k context. By hand
 ```bash
 # ~/.config/arcangel/arcangel.env
 ARCANGEL_TP=2
-# ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two with the most memory)
+# ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two discrete cards with the most memory)
 ```
 
-It is new and has been checked with both halves on one B580 (the answers match the single-card engine's), not yet
-on two cards. If you try it, please report the server's `tensor parallel` log line, `tok/s` and any errors in an
-issue. `ARCANGEL_TP_P2P=0` turns off peer-to-peer copies between the cards; `ARCANGEL_TP_MODE=host` uses slower,
-host-synchronised exchanges for debugging.
+It is new: checked with both halves on one B580 (the answers match the single-card engine's), and by a user on two
+Arc Pro B70s (151 tok/s with speculative decoding, in host-synchronised mode). If you try it, please report the
+server's `tensor parallel` log line, `tok/s` and any errors in an issue. Cards without peer-to-peer access to each
+other (common on desktop boards: each slot on its own root port) use host-synchronised exchanges;
+`ARCANGEL_TP_MODE=event` forces the event mode, which crashed on such a system. `ARCANGEL_TP_P2P=0` turns off
+peer-to-peer copies between the cards.
 
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 

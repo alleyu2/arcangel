@@ -60,6 +60,15 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
             link_.p2p = false;
         }
     }
+    // Two cards without peer-to-peer: EVENT mode crashed on the first request on two Arc Pro B70s (xe refusing P2P
+    // across root ports; both cards' copy / compute engines page-faulted, CAT errors, at the first cross-card event
+    // wait), HOST mode served fine. Use HOST there unless ARCANGEL_TP_MODE=event asks otherwise.
+    const char * me = getenv("ARCANGEL_TP_MODE");
+    if (link_.mode == TpLink::EVENT && !same && !link_.p2p && !(me && std::string(me) == "event")) {
+        std::fprintf(stderr, "tensor parallel: no peer-to-peer between the cards: host-synchronised exchanges "
+                             "(ARCANGEL_TP_MODE=event forces event mode, which faulted on such systems)\n");
+        link_.mode = TpLink::HOST;
+    }
     for (int s = 0; s < 2; ++s) {
         float * buf;  // what shard s reads: the other shard's partials, in card s's memory (p2p) or in host memory
         if (link_.p2p) {
