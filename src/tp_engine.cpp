@@ -11,7 +11,7 @@
 
 namespace ink {
 
-TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits, const std::vector<int> & devs, TpLink::Mode mode,
+TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits, const std::vector<int> & devs,
                    bool use_graph) {
     if (devs.size() != 2) throw std::runtime_error("tensor parallel: ARCANGEL_TP_DEVS needs two devices");
     std::vector<sycl::device> gpus = level_zero_gpus();
@@ -24,7 +24,6 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
     ctx_ = std::make_unique<sycl::context>(devs_);
     q_.push_back(make_queue_in(*ctx_, gpus[devs[0]]));
     q_.push_back(make_queue_in(*ctx_, gpus[devs[1]]));
-    link_.mode = mode;
 
     // the weights, one shard at a time (shard 1's fit check then sees what shard 0 took on a shared card)
     for (int i = 0; i < 2; ++i) model_[i] = std::make_unique<Model>(q_[i], f, true, Shard{i, 2});
@@ -60,15 +59,6 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
             link_.p2p = false;
         }
     }
-    // Two cards without peer-to-peer: EVENT mode crashed on the first request on two Arc Pro B70s (xe refusing P2P
-    // across root ports; both cards' copy / compute engines page-faulted, CAT errors, at the first cross-card event
-    // wait), HOST mode served fine. Use HOST there unless ARCANGEL_TP_MODE=event asks otherwise.
-    const char * me = getenv("ARCANGEL_TP_MODE");
-    if (link_.mode == TpLink::EVENT && !same && !link_.p2p && !(me && std::string(me) == "event")) {
-        std::fprintf(stderr, "tensor parallel: no peer-to-peer between the cards: host-synchronised exchanges "
-                             "(ARCANGEL_TP_MODE=event forces event mode, which faulted on such systems)\n");
-        link_.mode = TpLink::HOST;
-    }
     for (int s = 0; s < 2; ++s) {
         float * buf;  // what shard s reads: the other shard's partials, in card s's memory (p2p) or in host memory
         if (link_.p2p) {
@@ -85,7 +75,6 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
             link_.wr[1 - s][pp] = buf + pp * link_.max_floats;
         }
     }
-    link_.bar = std::make_unique<std::barrier<>>(2);
     for (int i = 0; i < 2; ++i) eng_[i]->set_link(&link_, use_graph);
 
     worker_ = std::thread([this] {
@@ -125,8 +114,8 @@ TpEngine::~TpEngine() {
 std::string TpEngine::describe() const {
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "tensor parallel (EXPERIMENTAL): 2 shards, %s exchanges, %s; weights %.0f + %.0f MiB, prompt chunk %d",
-                  link_.mode == TpLink::HOST ? "host-synchronised" : link_.p2p ? "event (peer-to-peer)" : "event (through host memory)",
+                  "tensor parallel (EXPERIMENTAL): 2 shards, exchanges %s, %s; weights %.0f + %.0f MiB, prompt chunk %d",
+                  link_.p2p ? "peer-to-peer" : "through host memory",
                   devs_.size() == 1 ? "both on one card (test mode)" : "two cards", model_[0]->weight_bytes / 1048576.0,
                   model_[1]->weight_bytes / 1048576.0, eng_[0]->prefill_chunk());
     return buf;

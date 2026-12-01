@@ -141,7 +141,7 @@ private:
     TpLink * link_ = nullptr;
     uint64_t xn_ = 0;               // exchanges in the current operation (ping-pong half; reset at each operation)
     uint64_t mb_n_ = 0;             // exchanges so far (the link's mailbox index; equal on both shards)
-    bool xseg_ = false;             // the decode graph is in segments that end at the exchanges (EVENT mode)
+    bool xseg_ = false;             // tensor parallel: the decode graph is in segments that end at the exchanges
     float * xbuf_ = nullptr;        // decode: the partial sum of wo / the expert downs
     // makes buf (n floats, this shard's partial) the sum over the shards
     void xchg(const char * label, float * buf, size_t n);
