@@ -610,3 +610,46 @@ model's own NVFP4 experts in layers 0-19 (Q8_0 / Q5_K in 20-23), so on every Q4 
 - Removing unpacking from the Q2 recipes would mean expanding the codebooks: lossless 3-bit (2-bit level + sign)
   costs +0.9 GiB for the loop-core layers alone, which a B580 at 96k does not have, and the IQ2 grid levels
   (8, 25, 43, 62) are not evenly spaced, so a small decode step would remain.
+
+## Dense Q4_KR / Q6_KR matvecs on DP4A (2026-12-01, Arc 140V)
+
+Measured on `Inkling-2-Mini-Uncensored-Q4_K_M.gguf` (dense `proj` / `wo` in `Q4_KR` and LM `head` in `Q6_KR`, unlike Unsloth `UD-Q4_K_M` which uses `Q8_0R`). The dense per-token projections are ALU-bound, not bandwidth-bound: `proj:Q4_KR` ran at ~67 GB/s
+against the ~106 GB/s sustained read ceiling because every 32 values cost 16 nibble extracts and 16
+`fma`. Quantising the matvec input to int8 (one `f16`-free float scale per 32 values, llama.cpp q8_1
+style) and running the weights through `dot_acc` (`dp4a`) removes that: the nibble extraction happens
+once per 4 values, and the sub-block minimum is folded into a per-block sum instead of 32 multiplies.
+
+| Kernel (per decoded token) | float path | DP4A int8 |
+|---|---|---|
+| `proj:Q4_KR` | 7.22 ms | **5.57 ms** (1.30x) |
+| `wo:Q4_KR` | 2.71 ms | **2.21 ms** (1.22x) |
+| `head:Q6_KR` (`INK_MVQ8=7` only) | 4.67 ms | 4.65 ms (no gain: already read-bound) |
+| Graph decode, pos 0, 4-bit KV (`INK_MVQ8=3`) | 44.18 ms, 22.64 tok/s | **42.45 ms, 23.56 tok/s** |
+
+Verified against the same build with the path disabled: a 300-token prompt and 8 greedy decode steps
+through `libinkling.so` gave 8/8 decode top-1 matches (9/9 with prefill), KL 3.3e-3 mean / 1.05e-2 max
+(`INK_MVQ8=3` vs `0`, the usual range for a quantised path), while broken intermediate versions were
+KL 4-10 with 0-1/8 matches - always gate on logits, not on wall time.
+
+What made it work, and the traps:
+
+- **Sub-group coalescing is what pays.** One lane per 32-byte group (64 values, both nibble halves)
+  measured *slower* (6.37 ms) than the float path's neighbours expect: each lane then streams 32
+  contiguous bytes, so every load instruction strides 32 B across the sub-group. Lanes taking
+  consecutive 16-byte blocks (half a group: 16 values of chunk `2g`, 16 of chunk `2g+1`) make each
+  load one contiguous 256-byte run and reach 5.57 ms. The `cols % 64 == 0` requirement comes from the
+  pair of chunks in a group.
+- **The min correction needs the right sum.** `Q4_K` weights are `d*sc*q - dmin*m`, so the second
+  term is `-dmin*m*sum(x)`. `k_quant_x` stores `sum(x)` per 32 values; `k_quant_act` (the expert
+  down path) stores the integer sum of the quantised values instead, and each consumer matches its own
+  quantiser. Feeding the dense path `k_quant_act` sums subtracts the minimum ~127x too strongly
+  (KL 10). A lane that covers only half a block must also form its own half sum (`dp4a` with
+  `0x01010101`) and scale it by the block's activation scale, rather than reusing the block sum.
+- **Not every dense input is `D` wide.** `wo` reads the whole attention output (`n_head * head_dim` =
+  3072, not 2304); quantising only `D` values left the tail of the matrix multiplying stale memory
+  and was the single largest error in the first working-looking version.
+- `INK_MVQ8` is a bitmask for A/B testing: bit 0 `proj`, 1 `wo`, 2 `head` (default `3`, `proj` + `wo`; bit 2 is off by default since `head:Q6_KR` is read-bound; `0` = float path). Bits isolate a bad kernel in minutes instead of bisecting builds.
+
+Remaining on the table: `down:Q8_0R` (4.41 ms) has no DP4A path yet - `has_down_q8()` covers
+`NVFP4R` / `Q2_0R` / `Q5_0R` only, and `Q8_0R` is the easiest case (already int8 values, one `f16`
+scale per 32). `gate_up` (12.64 ms) and `down:Q5_0R` (4.97 ms) are on it already.

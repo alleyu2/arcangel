@@ -64,6 +64,10 @@ struct MvJob {
     const float * x2 = nullptr;
     float * y = nullptr;
     float cap = 0.0f;  // > 0: y = cap * tanh(y / cap)
+    // optional int8 form of x for the DP4A path (xq[c], per-32-block scale xd[c / 32] and input sum xs[c / 32]);
+    // used only when split >= cols (x2 has no int8 copy)
+    const int8_t * xq = nullptr;
+    const float * xd = nullptr, * xs = nullptr;
 };
 
 // ---------------------------------------------------------------------------------------------------

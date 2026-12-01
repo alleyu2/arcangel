@@ -32,6 +32,7 @@ struct MvGroup {
     MvJob * jobs = nullptr;
     int n = 0;     // jobs
     int rows = 0;  // total rows
+    bool q8 = false;  // every job has an int8 activation (DP4A dense kernel)
 };
 
 class FastEngine {
@@ -194,6 +195,10 @@ private:
     float * f_ = nullptr, * fraw_ = nullptr, * fn_ = nullptr, * act_ = nullptr, * logits_dev_ = nullptr, * wts_ = nullptr;
     int32_t * ids_ = nullptr;
     int8_t * fq_ = nullptr;           // the FFN input quantised to int8 (codebook experts)
+    int8_t * mq_ = nullptr;           // the dense projections' / wo's / head's inputs quantised to int8 (DP4A), 5 slots
+    float * mqd_ = nullptr, * mqs_ = nullptr;
+    int mq_stride_ = 0;               // values per slot (>= D: wo reads n_head * head_dim)
+    int mv8_ = 3;  // dense Q4_KR / Q6_KR on DP4A (bit 0 proj, 1 wo, 2 head; default 3 since head:Q6_KR is read-bound; INK_MVQ8 overrides)
     int8_t * aq_ = nullptr;           // the experts' activations quantised to int8 (DP4A down)
     float * aqd_ = nullptr, * aqs_ = nullptr;
     float * fqd_ = nullptr, * fqs_ = nullptr;

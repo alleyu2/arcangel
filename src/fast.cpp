@@ -127,6 +127,14 @@ inline float unit_q8x(const RowRef rr, int ib, const sycl::int4 x0, const sycl::
         const float dmin = h2f_bits((uint16_t) (dd >> 16));
         const int32_t isum = q5_q8_isum(wp, qh, x0, x1);
         return d * (float) (sm & 0xFFu) * xdb * (float) isum - dmin * (float) (sm >> 8) * xsb;
+    } else if constexpr (T == q::Q6_KR) {
+        // int8 values, one int8 scale per 16 values, d per 256: two dp4a groups a 32-value block
+        const sycl::int4 * wv = (const sycl::int4 *) (rr.p + 32 * ib);
+        int32_t s0 = 0, s1 = 0;
+        for (int k = 0; k < 4; ++k) s0 = dp4a(wv[0][k], x0[k], s0);
+        for (int k = 0; k < 4; ++k) s1 = dp4a(wv[1][k], x1[k], s1);
+        const float df = h2f_bits(*(const uint16_t *) (rr.a2 + (ib / 8) * 2)) * xdb;
+        return df * ((float) (int8_t) rr.a[2 * ib] * (float) s0 + (float) (int8_t) rr.a[2 * ib + 1] * (float) s1);
     } else {
         return unit_dot<T>(unit_load<T>(rr, ib), x0, x1, xdb, xsb, tb);
     }
@@ -140,9 +148,40 @@ inline float unit_q8(const RowRef rr, int ib, const int8_t * xq, const float * x
 
 template <uint32_t T>
 inline float lane_dot_q8(const RowRef rr, int cols, const int8_t * xq, const float * xd, const float * xsum, int lane, const q::Tabs & tb) {
-    float acc = 0.0f;
-    for (int ib = lane; ib < cols / 32; ib += SG) acc += unit_q8<T>(rr, ib, xq, xd, xsum, tb);
-    return acc;
+    if constexpr (T == q::Q4_KR) {
+        // dense rows (projections): a 32-byte group holds the low nibbles of the first 32-value chunk and
+        // the high nibbles of the second, so one 16-byte load feeds 16 values of each. Lanes take
+        // consecutive 16-byte blocks, so each load instruction reads one contiguous run across the
+        // sub-group (the 64-value form has every lane streaming 32 bytes and strides the loads instead)
+        float acc = 0.0f;
+        for (int s = lane; s < cols / 32; s += SG) {
+            const int g = s / 2, h = s & 1;  // 64-value group, half (chunk 2g low nibbles, 2g + 1 high)
+            const sycl::uint4 wv = *(const sycl::uint4 *) (rr.p + 16 * s);
+            const int lo = 64 * g + 16 * h, hi = lo + 32;
+            const sycl::int4 xl = *(const sycl::int4 *) (xq + lo);
+            const sycl::int4 xh = *(const sycl::int4 *) (xq + hi);
+            // each lane covers half of chunk 2g and half of chunk 2g + 1, so the sums the min correction
+            // needs are the lane's own halves, not the whole-block sums in xsum
+            int32_t il = 0, ih = 0, sl = 0, sh = 0;
+            for (int k = 0; k < 4; ++k) {
+                il = dp4a((int32_t) (wv[k] & 0x0F0F0F0Fu), xl[k], il);
+                ih = dp4a((int32_t) ((wv[k] >> 4) & 0x0F0F0F0Fu), xh[k], ih);
+                sl = dp4a(0x01010101, xl[k], sl);
+                sh = dp4a(0x01010101, xh[k], sh);
+            }
+            const uint8_t * sm = rr.a + (g / 4) * 16 + 4 * (g % 4);  // (scale, min) of chunks 2g and 2g + 1
+            const float d = h2f_bits(*(const uint16_t *) (rr.a2 + (g / 4) * 4));
+            const float dmin = h2f_bits(*(const uint16_t *) (rr.a2 + (g / 4) * 4 + 2));
+            const float dx0 = xd[2 * g], dx1 = xd[2 * g + 1];
+            acc += dx0 * (d * (float) sm[0] * (float) il - dmin * (float) sm[1] * (float) sl) +
+                   dx1 * (d * (float) sm[2] * (float) ih - dmin * (float) sm[3] * (float) sh);
+        }
+        return acc;
+    } else {
+        float acc = 0.0f;
+        for (int ib = lane; ib < cols / 32; ib += SG) acc += unit_q8<T>(rr, ib, xq, xd, xsum, tb);
+        return acc;
+    }
 }
 
 
@@ -271,6 +310,28 @@ sycl::event k_mv(sycl::queue & q, const MvJob * jobs, int njobs, int total_rows)
     });
 }
 
+// Same job layout, the activations already int8 (DP4A); the dense projections and the head read the same bytes
+// a token as the float kernels but do 4 values a multiply-add.
+template <uint32_t T>
+sycl::event k_mv_q8(sycl::queue & q, const MvJob * jobs, int njobs, int total_rows) {
+    const size_t groups = (size_t) (total_rows + RPG - 1) / RPG;
+    return q.submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const q::Tabs tb;
+            const auto sg = it.get_sub_group();
+            const int row = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]);
+            if (row >= total_rows) return;
+            int j = 0;
+            while (j + 1 < njobs && row >= jobs[j + 1].row0) ++j;
+            const MvJob & b = jobs[j];
+            const int r = row - b.row0;
+            float v = lane_dot_q8<T>(row_of(b.w, (size_t) r), b.cols, b.xq, b.xd, b.xs, (int) sg.get_local_id()[0], tb);
+            v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+            if (sg.get_local_id()[0] == 0) b.y[r] = b.cap > 0.0f ? b.cap * sycl::tanh(v / b.cap) : v;
+        });
+    });
+}
+
 // Few-row matrices in an elementwise format (router, loop-control down projections): one work-group per
 // row, so a 64-row matrix still spreads over 64 work-groups.
 template <uint32_t T> sycl::event k_mv_wide(sycl::queue & q, const MvJob * jobs, int njobs, int total_rows) {
@@ -373,9 +434,9 @@ sycl::event k_topk(sycl::queue & q, const float * logits, const float * pb, int 
     });
 }
 
-// Quantise a D-vector to int8 in blocks of 32 (llama.cpp q8_1 style): scale, values, block sum.
-sycl::event k_quant_x(sycl::queue & q, const float * x, int8_t * xq, float * xd, float * xs) {
-    constexpr int nblk = D / 32;
+// Quantise a vector to int8 in blocks of 32 (llama.cpp q8_1 style): scale, values, block sum.
+sycl::event k_quant_x(sycl::queue & q, const float * x, int n, int8_t * xq, float * xd, float * xs) {
+    const int nblk = n / 32;
     return q.parallel_for(sycl::nd_range<1>((size_t) (nblk + RPG - 1) / RPG * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         const int b = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]);
@@ -513,6 +574,8 @@ struct ProjConvArgs {
     bool drop = false;
     float * part = nullptr;  // tensor parallel: write the projection (D) here and stop (no convolution, no residual)
     float * part2 = nullptr;  // tensor parallel: and here (where the other shard reads it)
+    const int8_t * xq = nullptr;  // int8 copy of x (DP4A dense rows)
+    const float * xd = nullptr, * xs = nullptr;
 };
 
 template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const ProjConvArgs a) {
@@ -527,7 +590,12 @@ template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const
             const int lane = (int) sg.get_local_id()[0];
             float y = 0.0f;
             if (a.nu == 0) {
-                y = lane_dot<T>(row_of(a.w, (size_t) i), a.cols, a.x, a.x, a.cols, lane, tb);
+                if constexpr (T == q::Q4_KR || T == q::Q6_KR) {
+                    y = a.xq ? lane_dot_q8<T>(row_of(a.w, (size_t) i), a.cols, a.xq, a.xd, a.xs, lane, tb)
+                             : lane_dot<T>(row_of(a.w, (size_t) i), a.cols, a.x, a.x, a.cols, lane, tb);
+                } else {
+                    y = lane_dot<T>(row_of(a.w, (size_t) i), a.cols, a.x, a.x, a.cols, lane, tb);
+                }
             } else {
                 for (int k = 0; k < a.nu; ++k) {
                     const int e = a.ids[k];
@@ -837,7 +905,10 @@ std::vector<MvGroup> FastEngine::plan_mv(const std::vector<MvJob> & js) {
             rows += j.rows;
             g.push_back(j);
         }
-        plan.push_back({t, jobs(g), (int) g.size(), rows});
+        const int unit = t == q::Q4_KR ? 64 : t == q::Q6_KR ? 32 : 0;  // the unit the DP4A dense kernel reads
+        bool q8 = unit > 0;
+        for (const MvJob & j : g) q8 = q8 && j.xq && j.split >= j.cols && j.cols % unit == 0;
+        plan.push_back({t, jobs(g), (int) g.size(), rows, q8});
     }
     return plan;
 }
@@ -874,6 +945,12 @@ void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) 
         const char * label = profile ? tlabel(label0, g.type) : label0;
         dispatch_type(g.type, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
+            if constexpr (T == q::Q4_KR || T == q::Q6_KR) {
+                if (g.q8) {
+                    P(label, k_mv_q8<T>(q_, g.jobs, g.n, g.rows));
+                    return;
+                }
+            }
             if constexpr (q::shape(T).elems == 1) {
                 if (g.rows <= 512) {
                     P(label, k_mv_wide<T>(q_, g.jobs, g.n, g.rows));
@@ -955,6 +1032,11 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     aqs_ = dev<float>((size_t) 8 * h.n_ff / 32);
     fqd_ = dev<float>(D / 32);
     fqs_ = dev<float>(D / 32);
+    mq_stride_ = std::max(D, h.n_head * h.head_dim);  // wo reads the whole attention output
+    mq_ = dev<int8_t>((size_t) 5 * mq_stride_);
+    mqd_ = dev<float>((size_t) 5 * (mq_stride_ / 32));
+    mqs_ = dev<float>((size_t) 5 * (mq_stride_ / 32));
+    if (const char * e = getenv("INK_MVQ8")) mv8_ = atoi(e);
     router_logits_ = dev<float>(256);
     btok_ = dev<int32_t>(TB_);
     bids_ = dev<int32_t>((size_t) TB_ * h.n_used);
@@ -1302,7 +1384,27 @@ void FastEngine::visit(const Visit & v) {
         pj.push_back(job(L.k_conv_proj, nin[1], nin[1], 1 << 30, kdyn));
         pj.push_back(job(L.v_conv_proj, nin[2], nin[2], 1 << 30, vdyn));
     }
+    // int8 copies of the projection inputs (DP4A dense path): slot per nin vector, quantised before step 4
+    if (mv8_ & 1) {
+        for (MvJob & j : pj) {
+            const int unit = j.type == q::Q4_KR ? 64 : j.type == q::Q6_KR ? 32 : 0;
+            const int slot = j.x == nin[0] ? 0 : j.x == nin[1] ? 1 : j.x == nin[2] ? 2 : -1;
+            if (unit == 0 || slot < 0 || j.split < j.cols || j.cols != D || j.cols % unit != 0) continue;
+            j.xq = mq_ + (size_t) slot * mq_stride_;
+            j.xd = mqd_ + (size_t) slot * (mq_stride_ / 32);
+            j.xs = mqs_ + (size_t) slot * (mq_stride_ / 32);
+        }
+    }
     const std::vector<MvGroup> proj_plan = plan_mv(pj);
+    int qmask = 0;
+    for (const MvGroup & g : proj_plan) {
+        if (!g.q8) continue;
+        for (const MvJob & j : pj) {
+            if (j.type != g.type || !j.xq) continue;
+            const int slot = j.x == nin[0] ? 0 : j.x == nin[1] ? 1 : j.x == nin[2] ? 2 : -1;
+            if (slot >= 0) qmask |= 1 << slot;
+        }
+    }
     const std::vector<MvGroup> router_plan = plan_mv({job(L.gate_inp, f_, f_, 1 << 30, router_logits_)});
     if (jobs_only_) return;
 
@@ -1373,6 +1475,9 @@ void FastEngine::visit(const Visit & v) {
     }
 
     // 4: projections, grouped by weight format
+    for (int s = 0; s < 3; ++s)
+        if (qmask & (1 << s))
+            P("quant_proj", k_quant_x(q_, nin[s], D, mq_ + (size_t) s * mq_stride_, mqd_ + (size_t) s * (mq_stride_ / 32), mqs_ + (size_t) s * (mq_stride_ / 32)));
     run_mv("proj", proj_plan);
 
     // 5: Q/K/V/R post-processing and the cache write
@@ -1739,6 +1844,17 @@ void FastEngine::visit(const Visit & v) {
         a.drop = v.push >= 0;
         a.part = link_ ? xbuf_ : nullptr;
         a.part2 = xpart2();
+        if (mv8_ & 2) {
+            const int unit = L.wo.ktype == q::Q4_KR ? 64 : L.wo.ktype == q::Q6_KR ? 32 : 0;
+            if (unit > 0 && a.cols % unit == 0 && a.cols <= mq_stride_) {
+                int8_t * xq = mq_ + (size_t) 4 * mq_stride_;
+                float * xd = mqd_ + (size_t) 4 * (mq_stride_ / 32), * xs = mqs_ + (size_t) 4 * (mq_stride_ / 32);
+                a.xq = xq;
+                a.xd = xd;
+                a.xs = xs;
+                P("quant_wo", k_quant_x(q_, att_, a.cols, xq, xd, xs));
+            }
+        }
         dispatch_type(L.wo.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             P(profile ? tlabel("wo", T) : "wo", stage_tabs ? k_proj_conv<T, true>(q_, a) : k_proj_conv<T, false>(q_, a));
@@ -1846,7 +1962,7 @@ void FastEngine::visit(const Visit & v) {
     {
         bool q8 = false;
         dispatch_type(L.gate_up.ktype, [&](auto tag) { q8 = has_q8<decltype(tag)::value>(); });
-        if (q8) P("quant_x", k_quant_x(q_, f_, fq_, fqd_, fqs_));
+        if (q8) P("quant_x", k_quant_x(q_, f_, D, fq_, fqd_, fqs_));
         GateUpArgs a{wref(L.gate_up), fq_, fqd_, fqs_, (int) L.gate_up.ne[0], (int) L.gate_up.ne[1], h.n_ff, h.n_used, f_,
                      L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, ids_, act_, h.situ_beta, h.situ_lb};
         dispatch_type(L.gate_up.ktype, [&](auto tag) {
@@ -1948,7 +2064,13 @@ void FastEngine::record() {
     // output: depth mix with the final blocks, norm, LM head with softcap
     const W & o = m_.output;
     if (!o.ok()) return;  // tensor parallel: the LM head is on shard 0
-    const std::vector<MvGroup> head = plan_mv({MvJob{wref(o), o.ktype, (int) o.ne[0], (int) o.ne[1], 0, 1 << 30, f_, f_, logits_dev_, h.softcap}});
+    MvJob hjob{wref(o), o.ktype, (int) o.ne[0], (int) o.ne[1], 0, 1 << 30, f_, f_, logits_dev_, h.softcap};
+    if ((mv8_ & 4) && (o.ktype == q::Q4_KR || o.ktype == q::Q6_KR)) {  // slot 3 of the int8 activation buffers
+        hjob.xq = mq_ + (size_t) 3 * mq_stride_;
+        hjob.xd = mqd_ + (size_t) 3 * (mq_stride_ / 32);
+        hjob.xs = mqs_ + (size_t) 3 * (mq_stride_ / 32);
+    }
+    const std::vector<MvGroup> head = plan_mv({hjob});
     if (!run) return;
     MixArgs a;
     for (size_t s = 0; s < sch.out_blocks.size(); ++s) a.st[s] = store_ + (size_t) sch.out_blocks[s] * D;
@@ -1961,6 +2083,8 @@ void FastEngine::record() {
     a.normw[0] = m_.output_norm.f32();
     P("out_mix", k_mix(q_, a));
     if (cap_taps) P("tap", q_.memcpy(tgt_feats_ + (size_t) 3 * tap_cap_ * D, f_, (size_t) D * sizeof(float)));
+    if (!head.empty() && head[0].q8)
+        P("quant_head", k_quant_x(q_, f_, D, mq_ + (size_t) 3 * mq_stride_, mqd_ + (size_t) 3 * (mq_stride_ / 32), mqs_ + (size_t) 3 * (mq_stride_ / 32)));
     run_mv("head", head);
 }
 
