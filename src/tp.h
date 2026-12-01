@@ -8,8 +8,8 @@
 // peer-to-peer access, else pinned host memory), then adds the other's. No event of one card is ever waited on by
 // the other card's queue: a shard's host thread waits for its OWN copy (put), publishes it, and launches its next
 // work once the other shard has published too (take). (A GPU waiting on the other card's event page-faulted on two
-// Arc Pro B70s without peer-to-peer; GRIMOIRE's two-card Inkling engine works this way on such boards.) The decode
-// command graph is recorded in segments that end at the exchanges, one graph launch per segment.
+// Arc Pro B70s without peer-to-peer.) The decode command graph is recorded in segments that end at the exchanges,
+// one graph launch per segment.
 // (A kernel spinning on a flag in host memory was tried first: on this driver its loads of host memory never
 // saw the other side's writes reliably. tests/test_link.cpp has the measurements.)
 #pragma once

@@ -60,10 +60,7 @@ Waiting for the other card (`src/tp.h`): no event of one card is ever waited on 
 shard's host thread waits for its own copy, publishes it in a small mailbox, and launches its next work once the
 other shard has published too. The decode command graph is recorded in ~97 segments that end at the exchanges, one
 graph launch per segment; the producing kernels (wo, the expert downs) write the partial straight to where the other
-card reads it, and the kernel after the exchange adds it, so an exchange costs no extra commands. This is how
-GRIMOIRE's two-card Inkling engine works on B70s without peer-to-peer (`tools/inkling2_gpu.cpp`: launch a segment,
-wait for its own event, meet the other card's host thread, launch the next); its two-card decode step is ~24 ms
-against ~30 on one B70.
+card reads it, and the kernel after the exchange adds it, so an exchange costs no extra commands.
 
 History (2026-12-01). The first version made the GPU wait instead: the add was submitted depending on the other
 card's copy event, and nothing waited on the host (3.3-5.3 us a hop on one B580). On two Arc Pro B70s on an Arrow
@@ -83,7 +80,7 @@ on two cards.
 - **Tried and dropped: a kernel spinning on a flag in host memory.** On this driver (compute-runtime 26.35, xe) a
   kernel's polls of host memory did not reliably see the CPU's or the other device's writes (plain atomic loads and
   read-modify-writes each failed in some runs), and a GPU -> CPU -> GPU round trip took ~30 ms because the GPU's
-  stores reached host memory late. (GRIMOIRE saw the same: its device-side poll hung an engine.)
+  stores reached host memory late.
 
 ## Scope of v1
 

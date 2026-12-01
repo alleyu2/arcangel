@@ -5,12 +5,12 @@ oneAPI 2026.0, Unsloth UD-Q2_K_XL. Run-to-run noise is about ±10% on short runs
 >= 2k prompt tokens and repeat before trusting a difference. Correctness gate for every change:
 `test-forward MODEL ref/p1 prefill` (and `graph` for decode) must report MATCH with KL in the 0.001-0.002 range.
 
-## Where things stand (2026-11-29, Arc B580)
+## Where things stand (2026-12-01, Arc B580)
 
 Through the server, temperature 1, 96k context, 4-bit KV. "Default" is the full-VRAM setup as installed: copy
 drafting + the DFlash2 draft model (see [DFlash2 drafter](#dflash2-drafter-2026-11-28)).
 
-| | llama.cpp Vulkan + DSpark | full VRAM (Q2_K_XL), default | full VRAM, speculative decoding off | offload (Q4_K_XL) |
+| | llama.cpp Vulkan + DSpark | full VRAM (Q2_K_XL), default | full VRAM, speculative decoding off | offload (Q4_K_XL), speculative decoding off |
 |---|---|---|---|---|
 | six coding requests x 2 seeds | | 103 tok/s | 65 tok/s | |
 | generation, short context (new code) | 33-38 tok/s | 90 | 67 | 44 |
@@ -18,6 +18,13 @@ drafting + the DFlash2 draft model (see [DFlash2 drafter](#dflash2-drafter-2026-
 | file rewrites (copy-heavy edits) | | ~140 | 65 | |
 | prompt 4k / 16k / 32k / 90k | ~225 at 4k | 984 / 943 / 883 / 705 | (same) | 609 / 590 at 4k / 16k |
 | context | 32k (drafter) / 64k | 96k | 96k | 96k |
+
+Offload (Q4_K_XL) with speculative decoding, on by default there since 2026-11-30 (greedy through the server, so not
+the same conditions as the table): prose 51.4 tok/s, new code 59.3 (49.6 after a 55k prompt), a file rewrite 87.0
+(65.0 after 55k); prompt reading 4.4 s for 2k tokens, 107 s for 55k. See [Offload: speculative
+decoding](#offload-speculative-decoding-2026-11-30--12-01).
+
+Two cards (tensor parallel, experimental): not measured on two cards here; see [Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
 
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
@@ -427,8 +434,8 @@ experts (47%: IQ2 decode, not the dot products), the other dense formats and the
 
 **Cheaper checks (2026-11-29).** First a ceiling test: the check's IQ2 / IQ1 expert unpacking replaced by a plain
 2-bit shift-and-mask of the same bytes (no codebook lookups; wrong values, timing only) took a check of 8 from 49.4
-to only 45.8 ms. The codebook decode is ~7% of a check, not the bulk, so a faster unpack (the GRIMOIRE-style
-rewrite) cannot pay for itself. Per part against a decode step (check of 8 at 2k):
+to only 45.8 ms. The codebook decode is ~7% of a check, not the bulk, so a faster unpack (a rewrite
+around the native weight format) cannot pay for itself. Per part against a decode step (check of 8 at 2k):
 
 | | step | check of 8 | ratio | from the routing |
 |---|---|---|---|---|
@@ -487,7 +494,53 @@ is not mounted in the container yet).
   offloading; a Q8_0 embedding was repacked but read in the file layout (garbage, then a GPU hang).
 - Prompt reading: the GPU read each chunk's offloaded experts over PCIe (8.6 GB/s): 368-385 tok/s at 4k. Now
   each offloaded expert tensor is copied into the cache's VRAM by the copy engine (14.1 GB/s) before its
-  kernel: 470 tok/s at 4k, 452 at 16k; the cache is refilled after the prompt (~60 ms).
+  kernel: 470 tok/s at 4k, 452 at 16k; the cache is refilled after the prompt (~60 ms). (2026-12-01: when the
+  cache is smaller than a layer's gate-up tensor, as with the drafter's VRAM set aside, that tensor fell back to
+  PCIe reads, 25% slower prompts; it is now staged in expert ranges that fit, each on its own tiles.)
+
+## Offload: speculative decoding (2026-11-30 / 12-01)
+
+Details and every measurement: [docs/offload_speculative.md](docs/offload_speculative.md). B580, UD-Q4_K_XL with
+layers 0-5 and 18-23 in RAM, 96k, 4-bit KV, copy drafting + DFlash2, greedy through the server:
+
+| | speculation off | first version (11-30) | now (12-01) |
+|---|---|---|---|
+| prose | 44.2 tok/s | 46.2 | 51.4 |
+| new code (1,200 tokens) | 42.8 | 51.9 | 59.3 |
+| file rewrite (~2,300 tokens) | 44.9 | 73.4 | 87.0 |
+| new code / rewrite after a 55k prompt | 38.0 / 38.7 | | 49.6 / 65.0 |
+
+- **A check runs the CPU's experts for all its tokens at once** (`CpuExperts::run_batch`: each distinct expert read
+  once, token count a template parameter so the accumulators stay in registers, down projection in row tiles). A
+  check of 2 / 4 / 8 tokens costs 1.34 / 1.76 / 2.53 decode steps.
+- **Where a check's time goes** (`INK_CPU_TIME=1`, ~6 tokens): first 77-82 ms = CPU experts 43-47, the GPU's looped
+  core (CPU idle) 27, submitting ~1,000 kernels 8. Now ~69 ms = CPU 34-36, GPU 31-32, host 2.6.
+- **The checks feed the hot-expert cache's counts**: before, only plain steps did, and with speculation on most tokens
+  come from checks. Hits 14% -> 27%, +6-7%.
+- **Command-graph segments** cut where the host works (wait for the routing, run the CPU's experts): host time per
+  check 7.6 -> 2.6 ms.
+- **The GPU takes the uncached experts most of the check's tokens share, reading them from RAM over PCIe**
+  (`vpcie_pick`): an expert costs the GPU ~0.45 ms whatever its token count, the CPU ~0.07 ms per (token, expert) pair.
+  The split calibrates itself after each layer (settles at a cost ratio ~5 here). ~+5%.
+- **The limit is the RAM.** A CPU layer of a check reads ~110 MB of experts (CPU and PCIe together) in ~3 ms, ~37 GB/s
+  on this DDR4: staging the PCIe experts in VRAM first (14 GB/s copies against ~9-10 GB/s kernel reads) changed
+  nothing. More cache slots would help, but VRAM is full with the drafter (~380 MiB free with the desktop).
+- Dropped: 12 threads (slower), other cache refresh intervals and decays (same hits), a cache of recently used experts
+  (simulated: no better than frequency at the same size), pipelining two half-checks (estimated ~6%).
+
+## Two cards: tensor parallel (2026-11-30 / 12-01)
+
+Design and history: [docs/tensor_parallel.md](docs/tensor_parallel.md). Every layer split in half across the cards,
+two exchanges per layer visit (96 per token).
+
+- **Only measured with both halves on one B580** (`test-tp`, UD-Q2_K_XL): same answers as one card; decode 23.0 ms
+  against 14.9 ms single, checks of 8 56.8 against 39.8 ms, prompt reading 537 against 712 tok/s. With both halves on
+  one GPU the work runs one after the other, so these say nothing about two cards' speed.
+- **Two Arc Pro B70s (a user, Arrow Lake board, no peer-to-peer):** the first exchange scheme (the GPU waits on the
+  other card's event) crashed on the first request; a host-synchronised one served at 151 tok/s with speculative
+  decoding. Now one scheme for all: each card's host thread waits for its own copy, the graph segments stay; not yet
+  run on two cards.
+- Exchange cost on one B580 (`test-link`): 3.3 us a hop between kernels on two queues, 5.3 us between graph segments.
 
 ## KV cache
 

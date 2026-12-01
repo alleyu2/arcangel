@@ -22,7 +22,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - Two cards: the device pick no longer takes an integrated GPU (its memory is the system's RAM, so it outranked any
   card; this also hit single-card machines with an iGPU enabled) (thanks [prg3](https://github.com/prg3), PR #10).
 - Two cards: one way to exchange, and no GPU waits on the other card any more (each card's host thread waits for
-  its own copy, as in GRIMOIRE's two-card engine). The GPU-side waits crashed on two Arc Pro B70s without
+  its own copy). The GPU-side waits crashed on two Arc Pro B70s without
   peer-to-peer; `ARCANGEL_TP_MODE` (event / host) is gone. Not yet run on two cards.
 - **Faster unpacking**: NVFP4 experts (most of every Q4 recipe) and IQ2_XXS / IQ2_XS: UD-Q2_K_XL +1.3%, the
   UD-Q4_K_XL offload recipe +2% on a B580; more on the full-VRAM Q4 cards (not measured here).
