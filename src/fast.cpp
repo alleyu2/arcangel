@@ -960,6 +960,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bids_ = dev<int32_t>((size_t) TB_ * h.n_used);
     bpairs_ = dev<int32_t>((size_t) TB_ * h.n_used);
     btiles_ = dev<int32_t>(1 + 3 * ((size_t) TB_ * h.n_used / 8 + h.n_expert + 1));
+    btiles2_ = dev<int32_t>(1 + 3 * ((size_t) TB_ * h.n_used / 8 + h.n_expert + 1));  // one expert range's tiles
     bxa_ = dev<float>(TD);
     bxb_ = dev<float>(TD);
     bprelude_ = dev<float>(TD);
@@ -1254,6 +1255,8 @@ void FastEngine::enable_taps(TapCallback prefill_cb) {
     }
     if (!graphs_.empty()) build_graph();
     for (auto & g : vgraphs_) g.reset();
+    for (auto & g : vsegs_) g.clear();
+    for (auto & k : vsegk_) k.clear();
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2208,6 +2211,8 @@ void FastEngine::set_link(TpLink * link, bool use_graph) {
     xn_ = mb_n_ = 0;
     graphs_.clear();
     for (auto & g : vgraphs_) g.reset();
+    for (auto & g : vsegs_) g.clear();
+    for (auto & k : vsegk_) k.clear();
     vuse_graph_ = false;  // verify: direct submission (its graphs are not split at the exchanges yet)
     xseg_ = use_graph && link->mode == TpLink::EVENT;
     if (xseg_) {

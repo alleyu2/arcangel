@@ -177,9 +177,9 @@ decode steps. Copy drafting and DFlash2 as in the full-VRAM setups, measured thr
 
 | | speculation off | copy drafting + DFlash2 |
 |---|---|---|
-| Short answer (prose) | 44.2 tok/s | 46.2 tok/s |
-| New code (1,200 tokens) | 42.8 | 51.9 |
-| Rewriting a file (2,300 tokens) | 44.9 | 73.4 |
+| Short answer (prose) | 44.2 tok/s | 51.4 tok/s |
+| New code (1,200 tokens) | 42.8 | 59.3 |
+| Rewriting a file (2,300 tokens) | 44.9 | 87.0 |
 
 ### Arc Pro B60 (24 GB)
 
