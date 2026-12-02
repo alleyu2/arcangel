@@ -112,6 +112,13 @@ sycl::queue make_queue(bool profiling) {
     return sycl::queue(dev, sycl::property::queue::in_order{});
 }
 
+std::vector<int> auto_prompt_chunks(const sycl::device & dev) {
+    const bool big = !dev.get_info<sycl::info::device::host_unified_memory>() &&
+                     dev.get_info<sycl::info::device::max_compute_units>() >= 256;  // EUs: 8 a Xe-core
+    if (big) return {2048, 1024, 512, 256, 128};
+    return {1024, 512, 256, 128};
+}
+
 DeviceInfo describe(const sycl::device & dev) {
     DeviceInfo d;
     d.name = dev.get_info<sycl::info::device::name>();

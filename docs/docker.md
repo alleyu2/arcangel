@@ -6,7 +6,7 @@ checksum-verified tokenizer and chat template; the model is mounted from your di
 
 **The published image.** `ghcr.io/itstxl/arcangel` is this Dockerfile built from `main` by GitHub Actions
 ([release-image.yml](../.github/workflows/release-image.yml)) for every chip in `cards.tsv` (B570, B580, Pro B50,
-Pro B60, Pro B70 and the Lunar Lake 140V), with a build-provenance attestation:
+Pro B60, Pro B70 and the Lunar Lake 130V / 140V), with a build-provenance attestation:
 `gh attestation verify oci://ghcr.io/itstxl/arcangel:latest --repo itstxl/arcangel` checks that it was built by
 that workflow from this repository.
 

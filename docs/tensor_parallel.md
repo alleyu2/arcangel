@@ -1,6 +1,6 @@
 # Tensor parallel across two cards (experimental)
 
-Status: in progress, 2026-11-30. Steps 1-4 are built and checked with both shards on one B580; the two-card path needs a tester with two cards. A Reddit user reported a private two-card version
+Status: experimental, 2026-12-02. Built and checked with both shards on one B580, and run by users on two Arc Pro B70s on two boards (PR #10 without peer-to-peer, issue #13 with it): 154 tok/s on code, no faults. A Reddit user reported a private two-card version
 (2x B580 on Windows, UD-Q4_K_M at 204,800 context, ~94 tok/s short and ~77 at 100k). Their code is not
 published, so this is our own design. It is built to be checked on one card: both halves of the split run
 on the same GPU and must reproduce the single-card output.
@@ -72,6 +72,12 @@ Measuring on two cards: `INK_TP_TIME=1` prints, every 64 decode steps or checks,
 long each card's host thread waited for its own GPU and for the other card, and the wait per exchange.
 `INK_TP_SPIN=1` makes a card's host thread poll its GPU's event instead of sleeping on it (less wake-up latency, one
 busy CPU core a card). On one card both halves share the GPU, so neither shows there what it does on two.
+
+On two Arc Pro B70s with peer-to-peer (issue #13, 2026-12-02): an exchange costs ~1.75 us, 0.8% of a ~21.5 ms step;
+~92% of the step is each card's own GPU work, and the cards are balanced. The check graphs halve the exchange cost
+(`INK_TP_VGRAPH=0`: 3.65-4.4 us, 2.4x the wait for the other card), and `INK_TP_SPIN=1` gains nothing there (the
+own-GPU wait grows ~1 ms on a 6-core CPU), so it stays off. Further two-card speed has to come from the GPU work per
+token, not the exchanges.
 
 History (2026-12-01). The first version made the GPU wait instead: the add was submitted depending on the other
 card's copy event, and nothing waited on the host (3.3-5.3 us a hop on one B580). On two Arc Pro B70s on an Arrow

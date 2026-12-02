@@ -6,7 +6,7 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build
 ```
 
-`INK_AOT_TARGETS` is `bmg_g21` (B570, B580, Pro B50, Pro B60), `bmg_g31` (Pro B70), `lnl_m` (Arc 140V), or
+`INK_AOT_TARGETS` is `bmg_g21` (B570, B580, Pro B50, Pro B60), `bmg_g31` (Pro B70), `lnl_m` (Arc 130V and 140V), or
 a comma-separated list. Stop the server before benchmarking: the GPU is usually the desktop's too.
 
 ```

@@ -7,6 +7,10 @@
 # kv      K/V cache bits (8 or 4)
 # ctx     context length in tokens
 # status  tested: run on this card (B580 here; B60, B70, 140V by contributors); untested: sized from the card's memory, not run yet
+#         Lunar Lake (lnl_m): the Arc 130V and 140V share a PCI ID and both come with 16 or 32 GB of on-package
+#         memory, shared with the system; install.sh picks the row by memory (lnl16 below 24 GB) and names the GPU
+#         from the CPU (Core Ultra 5 2xxV: 130V). Its "offload" recipe offloads nothing (layers "none"): it is the
+#         smaller quant with more context, the memory being the system's anyway.
 # match   regular expression matched against `lspci` to detect the card
 # name    shown in the menu
 # oquant, okv, octx, olayers, ostatus: the offload recipe (--setup offload): quant, K/V bits, context, the
@@ -34,3 +38,5 @@ b50	bmg_g21	16	Q2_K_XL	8	262144	untested	Arc Pro B50|8086:e212	Arc Pro B50 (16 G
 b60	bmg_g21	24	Q4_K_XL	8	262144	tested	Arc Pro B60|8086:e211	Arc Pro B60 (24 GB)	Q4_K_XL	4	1048576	0-5,18-23	tested	Q4_K_XL	8	1048576	untested
 b70	bmg_g31	32	Q4_K_XL	8	524288	tested	Arc Pro B70|Battlemage G31	Arc Pro B70 (32 GB)	Q4_K_XL	8	1048576	0-5,18-23	untested	Q4_K_XL	8	1048576	untested
 140v	lnl_m	32	Q4_K_M	8	32768	tested	Arc 140V|8086:64a0	Arc 140V (Lunar Lake)	Q2_K_XL	4	98304	none	untested	-	-	-	-
+130v	lnl_m	32	Q4_K_M	8	32768	untested	Arc 130V|8086:64a0	Arc 130V (Lunar Lake)	Q2_K_XL	4	98304	none	untested	-	-	-	-
+lnl16	lnl_m	16	Q2_K_XL	4	32768	untested	8086:64a0	Lunar Lake, 16 GB	IQ1_S	4	65536	none	untested	-	-	-	-

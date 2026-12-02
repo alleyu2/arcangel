@@ -139,8 +139,9 @@ field() {  # field ID COLUMN
 
 if [ "${list:-0}" = 1 ]; then
   printf '%-6s %-22s  %-34s  %s\n' card name "full VRAM (--setup vram)" "offload (--setup offload)"
-  profiles | awk -F'\t' '{ printf "%-6s %-22s  %-8s %5dk %s-bit %-10s  %-8s %5dk %s-bit, experts of layers %s in RAM, %s\n",
-    $1, $9, $4, $6 / 1024, $5, $7, $10, $12 / 1024, $11, $13, $14
+  profiles | awk -F'\t' '{ where = $13 == "none" ? "nothing offloaded (shared memory)" : "experts of layers " $13 " in RAM"
+    printf "%-6s %-22s  %-8s %5dk %s-bit %-10s  %-8s %5dk %s-bit, %s, %s\n",
+    $1, $9, $4, $6 / 1024, $5, $7, $10, $12 / 1024, $11, where, $14
     if ($15 != "" && $15 != "-") printf "%-6s %-22s  two cards (--setup dual, EXPERIMENTAL): %s, %dk, %s-bit, %s\n", "", "", $15, $17 / 1024, $16, $18 }'
   exit 0
 fi
@@ -158,6 +159,14 @@ if [ -n "$gpus" ]; then
   done < <(profiles)
 fi
 [ -n "$gpus" ] && echo "$gpus" | sed 's/^/  found: /'
+# Lunar Lake: the Arc 130V and 140V share a PCI ID (8086:64a0) and both come with 16 or 32 GB of memory, which is
+# what decides the recipe (it is shared with the system): the row by memory, the GPU's name by the CPU
+if [ -n "$detected" ] && [ "$(field "$detected" 2)" = lnl_m ]; then
+  lnl_mem=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 + 0.5 }' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "$lnl_mem" -lt 24 ]; then detected=lnl16
+  elif grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | grep -Eq 'Ultra 5 2[0-9]{2}V'; then detected=130v
+  else detected=140v; fi
+fi
 
 [ $build_only = 1 ] && [ -z "$card" ] && card=${detected:-b580}
 if [ -z "$card" ]; then
@@ -192,10 +201,15 @@ if [ -z "$setup" ]; then
     echo "  Setups for the $cname:"
     printf '    1) Full VRAM   %-8s %5sk context, %s-bit cache   everything on the card: fastest (%s)\n' \
       "$(field "$card" 4)" $(( $(field "$card" 6) / 1024 )) "$(field "$card" 5)" "$(field "$card" 7)"
-    printf '    2) Offload     %-8s %5sk context, %s-bit cache   better quant or more context, about half the\n' \
-      "$(field "$card" 10)" $(( $(field "$card" 12) / 1024 )) "$(field "$card" 11)"
-    printf '                   generation speed: part of the experts in system RAM, needs ~32 GB of RAM (%s)\n' "$(field "$card" 14)"
-    echo   "                   (this machine has ${mem_gib} GB)"
+    if [ "$(field "$card" 13)" = none ]; then  # integrated GPU (Lunar Lake): its memory is the system's
+      printf '    2) Longer ctx  %-8s %5sk context, %s-bit cache   a smaller quant, longer conversations (%s)\n' \
+        "$(field "$card" 10)" $(( $(field "$card" 12) / 1024 )) "$(field "$card" 11)" "$(field "$card" 14)"
+    else
+      printf '    2) Offload     %-8s %5sk context, %s-bit cache   better quant or more context, about half the\n' \
+        "$(field "$card" 10)" $(( $(field "$card" 12) / 1024 )) "$(field "$card" 11)"
+      printf '                   generation speed: part of the experts in system RAM, needs ~32 GB of RAM (%s)\n' "$(field "$card" 14)"
+      echo   "                   (this machine has ${mem_gib} GB)"
+    fi
     dual_ok=0
     if [ "$card" = "$detected" ] && [ "$ndetected" -ge 2 ] && [ "$(field "$card" 15)" != "-" ] && [ -n "$(field "$card" 15)" ]; then
       dual_ok=1
@@ -218,7 +232,7 @@ case $setup in
   offload)
     quant=$(field "$card" 10); status=$(field "$card" 14); offload=$(field "$card" 13)
     ctx=${ctx:-$(field "$card" 12)}; kv=${kv:-$(field "$card" 11)}
-    [ "$mem_gib" -ge 28 ] || warn "the offload setup keeps ~8-9 GB of experts in RAM and wants ~32 GB in total; this machine has ${mem_gib} GB" ;;
+    [ "$offload" = none ] || [ "$mem_gib" -ge 28 ] || warn "the offload setup keeps ~8-9 GB of experts in RAM and wants ~32 GB in total; this machine has ${mem_gib} GB" ;;
   dual)
     quant=$(field "$card" 15); status=$(field "$card" 18); offload=""
     [ -n "$quant" ] && [ "$quant" != "-" ] || die "the $cname has no two-card recipe"
@@ -661,6 +675,7 @@ ARCANGEL_PORT=$port
 ARCANGEL_REASONING=low
 # ARCANGEL_STASH_RAM_GB=8   # host RAM for stashed conversations (default: a quarter of RAM)
 # ARCANGEL_DEVICE=1          # pick another Level Zero GPU (default: the one with the most memory)
+# ARCANGEL_CHUNK=2048        # prompt chunk in tokens (default: the largest that fits, 2048 on a Pro B70, else 1024)
 EOF
 ok "$CONF_DIR/arcangel.env"
 

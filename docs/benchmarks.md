@@ -79,6 +79,21 @@ latest kernel speed-ups):
 
 Prompts up to ~72k tokens were run; the 512k context loads but has not been filled.
 
+Reported by [@budkovsky](https://github.com/budkovsky) (issue #13; Ryzen 5 5600X, Ubuntu 26.04, native install),
+UD-Q4_K_XL, 8-bit cache, copy drafting + DFlash2, temperature 0.6, median of 3 runs over 2-4 sessions, nightly
+2026-12-02 (`ea8fdf5`):
+
+| | One B70, 512k | Two B70s, 512k | Two B70s, 1M |
+|---|---|---|---|
+| Code answer (1,200 tokens) | **119.5 tok/s** | **154.3 tok/s** | **154.8 tok/s** |
+| Short prose (400 tokens) | 83.4 tok/s | 94.1 tok/s | 93.0 tok/s |
+| Prompt reading, 7,669 tokens | 1,220 tok/s | 1,681 tok/s | 1,680 tok/s |
+| Load (warm / cold cache) | 23 s | 32 s | 32 s / 93 s |
+
+Two cards (experimental, `ARCANGEL_TP=2`) ran peer-to-peer on that AM4 board with no faults; a 320k-token prompt was
+read at 931 tok/s and the fact hidden in it recalled. With a prompt chunk of 2048 (the default on the B70 from the
+next nightly) two cards read prompts at 1,755 tok/s.
+
 ## Arc 140V (Lunar Lake)
 
 Reported by [@alpha2beta](https://github.com/alpha2beta) (Core Ultra 7 258V, 32 GB LPDDR5X-8533), UD-Q4_K_M,

@@ -16,15 +16,23 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Arc 130V (Lunar Lake)**, and Lunar Lake laptops with 16 GB: the 130V and 140V share a PCI ID and both come
+  with 16 or 32 GB of memory, so the installer picks the recipe by memory (16 GB: UD-Q2_K_XL at 32k, or UD-IQ1_S at
+  64k) and names the GPU from the CPU (Core Ultra 5 2xxV: 130V). Same build as the 140V (`lnl_m`); not yet run on
+  a 130V or a 16 GB machine.
 - **Decode no longer slows down with the context size you allocate**: attention launched work for every 256-key
   slice of the whole cache, not just the filled part (the command graph is recorded once), and the step that
   combines the slices read them all. Empty slices now write nothing and the combine stops at the last token.
-  B580, 96k context: decode step 15.3 -> 14.8 ms and a check of 8 tokens 41.7 -> 39.6 ms, now the same as at 8k. On
-  two Arc Pro B70s, 1M context decoded 9-10% slower than 512k (issue #13); this was the cause.
+  B580, 96k context: decode step 15.3 -> 14.8 ms and a check of 8 tokens 41.7 -> 39.6 ms, now the same as at 8k.
+  Arc Pro B70 at 512k (issue #13): code 104.9 -> 119.5 tok/s on one card; two cards 132.1 -> 154.3 at 512k and
+  119.7 -> 154.8 at 1M (1M was 9-10% slower than 512k; now the same).
 - Two cards: speculative checks run as recorded command-graph segments between the exchanges, like decode
   (they were submitted kernel by kernel); `INK_TP_VGRAPH=0` goes back. `INK_TP_TIME=1` prints where a step's time
-  goes (each card's GPU, waiting for the other card), and `INK_TP_SPIN=1` polls instead of sleeping (an A/B for
-  testers). Not yet measured on two cards.
+  goes (each card's GPU, waiting for the other card), and `INK_TP_SPIN=1` polls instead of sleeping. On two B70s
+  (issue #13) the graphed checks halve the exchange cost (~1.75 us an exchange, 0.8% of a step); spinning gains
+  nothing there and stays off.
+- Prompt chunk 2048 by default on big chips (>= 32 Xe-cores, the Pro B70): +4.5% prompt reading on two B70s; the
+  other cards keep 1024 (no gain on a B580). `ARCANGEL_CHUNK` in arcangel.env sets it (issue #13).
 - Fix: `ARCANGEL_DEVICE` in arcangel.env was ignored (`server/run.sh` did not export it) (issue #13).
 - Installer: with `--no-deps`, missing packages now come with the command that installs them (e.g. Ubuntu 26.04
   without `python3-venv`); Ninja is suggested when missing. Ubuntu 26.04 added to the tested list (issue #13).

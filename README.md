@@ -25,7 +25,7 @@
 
 **Free, open source, and fully local.** ArcAngel currently runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), a strong coding model, on Intel Xe2
-GPUs: the Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 140V in Lunar Lake laptops. It serves an
+GPUs: the Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an
 OpenAI-compatible API that [opencode](https://opencode.ai) and other coding agents use directly.
 
 - **Fast.** 100+ tok/s on coding tasks on an Arc B580, ~140 when rewriting files, 52 tok/s with 90k tokens of
@@ -75,9 +75,12 @@ Offload setup, other cards and the accuracy checks: [docs/benchmarks.md](docs/be
 | **Arc Pro B60** | 24 GB | UD-Q4_K_XL, 256k | UD-Q4_K_XL, 1M | both |
 | **Arc Pro B70** | 32 GB | UD-Q4_K_XL, 512k | UD-Q4_K_XL, 1M | full VRAM |
 | **Arc 140V** (Lunar Lake) | 32 GB shared | UD-Q4_K_M, 32k | UD-Q2_K_XL, 96k | full VRAM |
+| Arc 130V (Lunar Lake) | 32 GB shared | UD-Q4_K_M, 32k | UD-Q2_K_XL, 96k | not yet |
+| Arc 130V / 140V (Lunar Lake) | 16 GB shared | UD-Q2_K_XL, 32k | UD-IQ1_S, 64k | not yet |
 
 **Offload** keeps the experts of the 12 layers that run once per token in system RAM and computes them on the
-CPU alongside the GPU (needs ~32 GB of RAM). Two of the same card can split the model between them
+CPU alongside the GPU (needs ~32 GB of RAM); on Lunar Lake, whose GPU shares the system's memory, it is a smaller
+quant with more context instead. Two of the same card can split the model between them
 (experimental). Recipes: [cards.tsv](cards.tsv).
 
 ## Usage

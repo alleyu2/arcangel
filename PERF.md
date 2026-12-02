@@ -24,9 +24,9 @@ the same conditions as the table): prose 51.4 tok/s, new code 59.3 (49.6 after a
 (65.0 after 55k); prompt reading 4.4 s for 2k tokens, 107 s for 55k. See [Offload: speculative
 decoding](#offload-speculative-decoding-2026-11-30--12-01).
 
-Two cards (tensor parallel, experimental), two Arc Pro B70s (a user's report, UD-Q4_K_XL, 512k): +26% on code
-(132 against 105 tok/s on one B70), +38% prompt reading (1,683 against 1,216 tok/s), +14% short prose. See
-[Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
+Arc Pro B70 (a user's report, issue #13, UD-Q4_K_XL, 8-bit KV, nightly 2026-12-02): one card 119.5 tok/s on code,
+83.4 on short prose, 1,220 tok/s prompt (512k); two cards (tensor parallel, experimental) 154.8 / 93.0 / 1,680, the
+same at 1M. See [Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
 
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
@@ -556,11 +556,33 @@ two exchanges per layer visit (96 per token).
 
   No faults over ~1 h, ~12 restarts and a 320k-token prompt (931 tok/s prompt, 48.4 tok/s decode on it, the hidden
   fact recalled). 1M decoding 9-10% slower than 512k was the allocated-context cost below, fixed 2026-12-02.
+
+  Rerun on nightly `ea8fdf5` (the fix and the check graphs; 4 sessions per two-card row, 2 per one-card row):
+
+  | | one B70, 512k | two B70s, 512k | two B70s, 1M |
+  |---|---|---|---|
+  | prompt, 7,669 tokens | 1,220 tok/s | 1,681 | 1,680 |
+  | short prose, 400 tokens | 83.4 (+9%) | 94.1 (+8%) | 93.0 (+19%) |
+  | code, 1,200 tokens | 119.5 (+14%) | 154.3 (+17%) | 154.8 (+29%) |
+
+  1M now runs as fast as 512k. Short prose varies a lot between sessions (81-118 tok/s, the reasoning length and so
+  the draft acceptance change), so differences under ~5 tok/s are noise; some 1,200-token code answers end at the
+  token limit. Both cards at 99% load and ~230 W each during decode.
 - **Speculative checks as graph segments (2026-12-02).** With two cards the checks were submitted kernel by kernel,
   so after each of the 96 exchanges the host submitted the next layer's kernels while the GPU waited. They are now
   recorded at load like decode, split at the exchanges (`INK_TP_VGRAPH=0` goes back). On one B580 with both halves
   no change (56.3 -> ~57 ms a check of 8, within noise), as expected: there the waits overlap the other half's work.
-  Not yet measured on two cards; `INK_TP_TIME=1` reports each card's own-GPU and other-card waits for that.
+- **Where a two-card step goes (`INK_TP_TIME=1`, two B70s with peer-to-peer, 1M, issue #13).** A decode or check
+  operation takes ~21.5 ms with 96-97 exchanges: ~92% is each card waiting for its own GPU, ~0.16-0.20 ms waiting for
+  the other card, ~1.75 us an exchange (0.8% of the step). The two cards are balanced to < 0.05 ms. So the exchanges
+  have nothing left to give; what remains is the GPU work itself (the kernels a token runs), as on one card.
+  - Check graphs on (the default) against `INK_TP_VGRAPH=0`: 1.65-1.8 against 3.65-4.4 us an exchange and ~2.4x the
+    wait for the other card; code decode at the low end of its range without them. Kept on.
+  - `INK_TP_SPIN=1`: no gain, the own-GPU wait ~1 ms longer (two polling threads on a 6-core CPU). Kept off.
+  - Long prompt checks (7,669 tokens, 128 exchanges, ~230 ms): shard 1 waits 4.5 ms for shard 0, < 2%.
+- **Prompt chunk on two B70s:** 1,024 -> 1,680 tok/s, **2,048 -> 1,755 (+4.5%)**, 4,096 -> 1,715, 8,192 -> 1,660;
+  decode unchanged. On a B580 (G21) 2,048 gains nothing (8k prompt 982 -> 975, 32k 867 -> 880 tok/s) and 4,096 does
+  not fit at 96k, so the automatic chunk is 2,048 only on chips with >= 32 Xe-cores (`ARCANGEL_CHUNK` sets it).
 
 ## KV cache
 
