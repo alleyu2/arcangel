@@ -334,6 +334,7 @@ private:
     double vR_ = getenv("INK_VPCIE_R") ? atof(getenv("INK_VPCIE_R")) : 5.5;  // PCIe expert cost (vpcie_pick)
     void vcut(int kind, int ip, int vb);
     template <int VB> void build_vsegs(int bi);
+    void prebuild_vsegs();  // every check size's segments (tensor parallel: at set_link, one shard at a time)
 
     float * tgt_feats_ = nullptr;  // [4][tap_cap_][D] when taps are enabled
     int tap_cap_ = 0;

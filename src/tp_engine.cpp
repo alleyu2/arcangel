@@ -1,5 +1,7 @@
 #include "tp_engine.h"
 
+#include <chrono>
+
 #include "device.h"
 
 #include <cstdio>
@@ -138,8 +140,30 @@ void TpEngine::check_link() {
     if (broken_) throw std::runtime_error("tensor parallel: a shard failed earlier; restart the engine");
 }
 
+// INK_TP_TIME: every 64 operations, the wall time an operation and where each shard's host thread waited
+void TpEngine::time_op(double ms) {
+    op_ms_ += ms;
+    if (++ops_ % 64) return;
+    TpLink & L = link_;
+    const double n = 64.0, nx = (double) std::max<uint64_t>(1, L.n_take[0]);
+    std::fprintf(stderr,
+                 "tp timing, %.0f operations: %.2f ms an operation, %.0f exchanges each; waiting for its own GPU %.2f / %.2f ms, "
+                 "for the other card %.2f / %.2f ms (shard 0 / 1); %.1f us an exchange waiting for the other card (shard 0)\n",
+                 n, op_ms_ / n, nx / n, L.own_ms[0] / n, L.own_ms[1] / n, L.peer_ms[0] / n, L.peer_ms[1] / n, 1000.0 * L.peer_ms[0] / nx);
+    op_ms_ = 0;
+    for (int s = 0; s < TpLink::N; ++s) L.own_ms[s] = L.peer_ms[s] = 0, L.n_take[s] = 0;
+}
+
 template <typename F0, typename F1> auto TpEngine::both(F0 && f0, F1 && f1) -> decltype(f0()) {
     check_link();
+    struct Timer {  // the operation's wall time (INK_TP_TIME)
+        TpEngine * t;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        uint64_t x0 = t->link_.n_take[0];
+        ~Timer() {  // operations with exchanges only (not commits, snapshots)
+            if (t->link_.timing && t->link_.n_take[0] != x0) t->time_op(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+    } timer{this};
     post([&] {
         try {
             f1();

@@ -1407,19 +1407,9 @@ sycl::event k_vattn_r(sycl::queue & q, const VAttnArgs a) {
             const int pos0 = *a.pos0p, ntok = *a.ntokp, p_last = pos0 + ntok - 1;
             const int lo = swa ? sycl::max(0, pos0 - n_swa + 1) : 0;
             const int k0 = lo + c * ch;
-            if (k0 > p_last) {
-                for (int u = 0; u < ntok; ++u)
-                    #pragma unroll
-                    for (int j = 0; j < RATIO; ++j) {
-                        float * out = a.part + ((size_t) (u * nh + h0 + j) * pstride + c) * (HD + 2);
-                        if (t == 0) {
-                            out[0] = -INFINITY;
-                            out[1] = 0.0f;
-                        }
-                        if (t < HD) out[2 + t] = 0.0f;
-                    }
-                return;
-            }
+            // empty chunk: nothing to write, k_vcombine reads only the chunks up to the last token (the grid covers
+            // the whole cache because the check's graph is recorded once)
+            if (k0 > p_last) return;
             const int R_act = ntok * RATIO;
             for (int i = t; i < R_act * n_rel; i += AWG) {
                 const int r = i / n_rel, rr = i % n_rel, u = r / RATIO, j = r % RATIO;
@@ -1648,8 +1638,8 @@ sycl::event k_vattn(sycl::queue & q, const VAttnArgs a) {
 }
 
 template <int VB>
-sycl::event k_vcombine(sycl::queue & q, const float * part, const float * proj, float * att, const int32_t * ntokp,
-                       int nh, int nc, int pstride) {
+sycl::event k_vcombine(sycl::queue & q, const float * part, const float * proj, float * att, const int32_t * pos0p,
+                       const int32_t * ntokp, int nh, int nc, int pstride, int ch, bool swa, int n_swa) {
     constexpr int CG = 8;
     constexpr size_t PJ = 8704;
     return q.submit([&](sycl::handler & cgh) {
@@ -1662,11 +1652,14 @@ sycl::event k_vcombine(sycl::queue & q, const float * part, const float * proj, 
             const float * base = part + ((size_t) u * nh + hh) * pstride * (HD + 2);
             const float * pr = proj + (size_t) u * PJ;
             const float sk = pr[5504 + hh];
+            // the chunks k_vattn_r filled: up to the check's last token, from the window start of its first
+            const int pos0 = *pos0p, p_last = pos0 + *ntokp - 1, lo = swa ? sycl::max(0, pos0 - n_swa + 1) : 0;
+            const int ncl = sycl::min(nc, (p_last - lo) / ch + 1);
             float ml = -INFINITY;
-            for (int c = t; c < nc; c += CG * HD) ml = sycl::fmax(ml, base[c * (HD + 2)]);
+            for (int c = t; c < ncl; c += CG * HD) ml = sycl::fmax(ml, base[c * (HD + 2)]);
             const float M = sycl::fmax(sk, sycl::reduce_over_group(grp, ml, sycl::maximum<float>()));
             float ls = 0.0f, acc = 0.0f;
-            for (int c = gq; c < nc; c += CG) {
+            for (int c = gq; c < ncl; c += CG) {
                 const float mc = base[c * (HD + 2)];
                 if (mc == -INFINITY) continue;
                 const float w = sycl::exp(mc - M);
@@ -2091,7 +2084,7 @@ void FastEngine::vvisit(const Visit & v) {
                      max_vchunks_, swa, kv4_};
         if (swa) P("v_attn_swa", (k_vattn<INK_SWA_AWG, VB>(q_, aa)));
         else P("v_attn_full", (k_vattn<256, VB>(q_, aa)));
-        P(swa ? "v_comb_swa" : "v_comb_full", (k_vcombine<VB>(q_, vpart_, vproj_, vatt_, vntok_, nh, nc, max_vchunks_)));
+        P(swa ? "v_comb_swa" : "v_comb_full", (k_vcombine<VB>(q_, vpart_, vproj_, vatt_, vpos0_, vntok_, nh, nc, max_vchunks_, ch, swa, h.n_swa)));
     }
 
     // 7-9: wo + deferred 4-tap conv + fused vraw_ save + residual
@@ -2405,6 +2398,14 @@ void FastEngine::build_vgraph(int bi) {
     }
 }
 
+void FastEngine::prebuild_vsegs() {
+    init_verify();
+    build_vsegs<2>(0);
+    build_vsegs<4>(1);
+    build_vsegs<8>(2);
+    q_.wait();
+}
+
 bool FastEngine::can_fast_verify(int n) const {
     static const bool on = !getenv("INK_FAST_VERIFY") || std::string(getenv("INK_FAST_VERIFY")) != "0";
     return on && n >= 1 && n <= VFAST;  // with CPU experts (offload) too: checks are then submitted directly
@@ -2443,24 +2444,28 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
     q_.memcpy(vpos0_, &pos0, sizeof(int32_t));
     q_.memcpy(vntok_, &n, sizeof(int32_t));
     vnh_ = n;
-    if (vuse_graph_ && !profile && cpu_ && !vseg_fail_) {  // CPU experts: graph segments, the host's parts between
+    // CPU experts or tensor parallel: graph segments, the host's parts (CPU experts, the exchanges) between
+    if (vuse_graph_ && !profile && (cpu_ || link_) && !vseg_fail_) {
         if (vsegs_[bi].empty()) {
             if (bi == 0) build_vsegs<2>(0);
             else if (bi == 1) build_vsegs<4>(1);
             else build_vsegs<8>(2);
         }
         if (!vsegs_[bi].empty()) {
+            const int me = link_ ? m_.shard.index : 0, ot = 1 - me;
             for (size_t i = 0; i < vsegs_[bi].size(); ++i) {
+                if (i > 0 && vsegk_[bi][i - 1][0] == 2) link_->take(ot, mb_n_++);  // after the other card's copy
                 const sycl::event e = q_.ext_oneapi_graph(*vsegs_[bi][i]);
                 const int kind = vsegk_[bi][i][0];
-                if (kind >= 0) vhost(kind, vsegk_[bi][i][1], vb);
+                if (kind == 2) link_->put(me, mb_n_, e);  // the segment ends with this card's copy
+                else if (kind >= 0) vhost(kind, vsegk_[bi][i][1], vb);
                 if (kind == 1 && vgids2_) vadapt(e);  // the segment before the CPU's part ends with the GPU's experts
             }
             vn_ = n;
             return vb;
         }
     }
-    if (vuse_graph_ && !profile && !cpu_) {
+    if (vuse_graph_ && !profile && !cpu_ && !link_) {
         if (!vgraphs_[bi]) {
             if (bi == 0) build_vgraph<2>(0);
             else if (bi == 1) build_vgraph<4>(1);

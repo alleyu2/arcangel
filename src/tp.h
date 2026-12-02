@@ -17,9 +17,12 @@
 #include <sycl/sycl.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace ink {
 
@@ -36,20 +39,39 @@ struct TpLink {
     std::atomic<uint64_t> published[N] = {0, 0};
     std::atomic<bool> abort{false};  // a shard failed: stop waiting
 
+    // INK_TP_TIME=1: where each shard's host thread waits (TpEngine prints it); INK_TP_SPIN=1: put polls its event
+    // instead of a blocking wait (lower wake-up latency, one busy core a shard)
+    const bool timing = std::getenv("INK_TP_TIME") != nullptr;
+    const bool spin = std::getenv("INK_TP_SPIN") && std::string(std::getenv("INK_TP_SPIN")) != "0";
+    double own_ms[N] = {}, peer_ms[N] = {};  // waiting for this shard's own GPU / for the other shard
+    uint64_t n_take[N] = {};
+
     // shard s's n-th copy (event e, on s's own queue): wait for it on the host, then publish it
     void put(int s, uint64_t n, const sycl::event & e) {
+        const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (spin) {
+            using st = sycl::info::event_command_status;
+            for (int k = 0; k < 200000 && e.get_info<sycl::info::event::command_execution_status>() != st::complete; ++k)
+                __builtin_ia32_pause();
+        }
         sycl::event(e).wait();
+        if (timing) own_ms[s] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         published[s].store(n + 1, std::memory_order_release);
         published[s].notify_all();
     }
     // wait until shard s has published its n-th copy
     void take(int s, uint64_t n) {
+        const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (uint64_t k = 0; published[s].load(std::memory_order_acquire) <= n; ++k) {
             if (abort.load(std::memory_order_relaxed)) throw std::runtime_error("tensor parallel: the other shard failed");
             if (k > 4096) published[s].wait(published[s].load(std::memory_order_acquire), std::memory_order_acquire);
             else __builtin_ia32_pause();
         }
         if (abort.load(std::memory_order_relaxed)) throw std::runtime_error("tensor parallel: the other shard failed");
+        if (timing) {  // the waiting shard is the other one
+            peer_ms[1 - s] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ++n_take[1 - s];
+        }
     }
     void fail() {
         abort.store(true);

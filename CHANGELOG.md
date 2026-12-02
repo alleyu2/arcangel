@@ -16,7 +16,18 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
-Nothing yet since v1.1.0.
+- **Decode no longer slows down with the context size you allocate**: attention launched work for every 256-key
+  slice of the whole cache, not just the filled part (the command graph is recorded once), and the step that
+  combines the slices read them all. Empty slices now write nothing and the combine stops at the last token.
+  B580, 96k context: decode step 15.3 -> 14.8 ms and a check of 8 tokens 41.7 -> 39.6 ms, now the same as at 8k. On
+  two Arc Pro B70s, 1M context decoded 9-10% slower than 512k (issue #13); this was the cause.
+- Two cards: speculative checks run as recorded command-graph segments between the exchanges, like decode
+  (they were submitted kernel by kernel); `INK_TP_VGRAPH=0` goes back. `INK_TP_TIME=1` prints where a step's time
+  goes (each card's GPU, waiting for the other card), and `INK_TP_SPIN=1` polls instead of sleeping (an A/B for
+  testers). Not yet measured on two cards.
+- Fix: `ARCANGEL_DEVICE` in arcangel.env was ignored (`server/run.sh` did not export it) (issue #13).
+- Installer: with `--no-deps`, missing packages now come with the command that installs them (e.g. Ubuntu 26.04
+  without `python3-venv`); Ninja is suggested when missing. Ubuntu 26.04 added to the tested list (issue #13).
 
 ## v1.1.0
 

@@ -62,6 +62,17 @@ other shard has published too. The decode command graph is recorded in ~97 segme
 graph launch per segment; the producing kernels (wo, the expert downs) write the partial straight to where the other
 card reads it, and the kernel after the exchange adds it, so an exchange costs no extra commands.
 
+Speculative checks (2, 4 or 8 tokens) run the same way since 2026-12-02: each check size is recorded at load, one shard
+after the other, as graph segments that end at the exchanges (before, a check was submitted kernel by kernel, so
+after every hand-off the host had to submit the next layer's kernels one at a time while the GPU waited).
+`INK_TP_VGRAPH=0` goes back to direct submission. (Recording both shards' check graphs at the same moment, on first
+use, once gave wrong logits on one B580; recording at load avoids that.)
+
+Measuring on two cards: `INK_TP_TIME=1` prints, every 64 decode steps or checks, the time an operation takes, how
+long each card's host thread waited for its own GPU and for the other card, and the wait per exchange.
+`INK_TP_SPIN=1` makes a card's host thread poll its GPU's event instead of sleeping on it (less wake-up latency, one
+busy CPU core a card). On one card both halves share the GPU, so neither shows there what it does on two.
+
 History (2026-12-01). The first version made the GPU wait instead: the add was submitted depending on the other
 card's copy event, and nothing waited on the host (3.3-5.3 us a hop on one B580). On two Arc Pro B70s on an Arrow
 Lake board (PR #10; xe refuses peer-to-peer between the slots, different root ports) it crashed on the first request:

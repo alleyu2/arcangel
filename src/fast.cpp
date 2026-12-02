@@ -1583,17 +1583,9 @@ void FastEngine::visit(const Visit & v) {
                 const int pos = *posp;
                 const int lo = swa ? sycl::max(0, pos - n_swa + 1) : 0;
                 const int k0 = lo + c * ch;
-                if (k0 > pos) {  // empty chunk (uniform over the work-group)
-                    for (int j = 0; j < ratio; ++j) {
-                        float * out = part + ((size_t) (h0 + j) * pstride + c) * (HD + 2);
-                        if (t == 0) {
-                            out[0] = -INFINITY;
-                            out[1] = 0.0f;
-                        }
-                        if (t < HD) out[2 + t] = 0.0f;
-                    }
-                    return;
-                }
+                // empty chunk (uniform over the work-group): the combine reads only the chunks up to pos, so it
+                // writes nothing (the grid covers the whole cache because the graph is recorded once)
+                if (k0 > pos) return;
                 for (int i = t; i < ratio * HD; i += AWG) sq[i] = qf[h0 * HD + i];
                 for (int i = t; i < ratio * n_rel; i += AWG) sr[i] = rf[h0 * n_rel + i];
                 for (int i = t; i < ratio * HD; i += AWG) sa[i] = 0.0f;
@@ -1805,11 +1797,13 @@ void FastEngine::visit(const Visit & v) {
                 const auto grp = it.get_group();
                 const int hh = (int) it.get_group(0), t = (int) it.get_local_id(0), d = t % HD, gq = t / HD;
                 const float * base = part + (size_t) hh * pstride * (HD + 2);
+                const int pos = *posp, lo = swa ? sycl::max(0, pos - n_swa + 1) : 0;
+                const int ncl = sycl::min(nc, (pos - lo) / ch + 1);  // chunks with keys (the attention skips the rest)
                 float ml = -INFINITY;
-                for (int c = t; c < nc; c += CG * HD) ml = sycl::fmax(ml, base[c * (HD + 2)]);
+                for (int c = t; c < ncl; c += CG * HD) ml = sycl::fmax(ml, base[c * (HD + 2)]);
                 const float M = sycl::fmax(sk[hh], sycl::reduce_over_group(grp, ml, sycl::maximum<float>()));
                 float ls = 0.0f, acc = 0.0f;
-                for (int c = gq; c < nc; c += CG) {
+                for (int c = gq; c < ncl; c += CG) {
                     const float mc = base[c * (HD + 2)];
                     if (mc == -INFINITY) continue;
                     const float w = sycl::exp(mc - M);
@@ -2329,11 +2323,17 @@ void FastEngine::set_link(TpLink * link, bool use_graph) {
     for (auto & g : vgraphs_) g.reset();
     for (auto & g : vsegs_) g.clear();
     for (auto & k : vsegk_) k.clear();
-    vuse_graph_ = false;  // verify: direct submission (its graphs are not split at the exchanges yet)
+    // verify: graph segments split at the exchanges (run_fast_verify); INK_TP_VGRAPH=0 submits checks directly
+    static const bool vg = !getenv("INK_TP_VGRAPH") || std::string(getenv("INK_TP_VGRAPH")) != "0";
+    vuse_graph_ = use_graph && vg;
+    vseg_fail_ = false;
     xseg_ = use_graph;
     if (xseg_) {
         build_graph();
         xseg_ = !graphs_.empty();
+    }
+    if (vuse_graph_ && can_fast_verify(VFAST)) {  // the checks' segments now, one shard after the other (TpEngine)
+        prebuild_vsegs();
     }
 }
 
@@ -2352,6 +2352,15 @@ void FastEngine::xchg(const char * label, float * buf, size_t n) {
     };
     sycl::event copy = q_.memcpy(L.wr[me][pp], buf, n * sizeof(float));
     P(label, copy);
+    if (vrec_) {  // recording a check's graph segments: end this one with the copy, run_fast_verify meets the peer
+        vrec_->end_recording(q_);
+        vsegs_[vrec_bi_].push_back(std::make_unique<ExecGraph>(vrec_->finalize()));
+        vsegk_[vrec_bi_].push_back({2, -1});
+        vrec_ = std::make_unique<ModGraph>(q_.get_context(), q_.get_device());
+        vrec_->begin_recording(q_);
+        P(label, q_.submit(add));
+        return;
+    }
     if (rec_) {
         // recording the decode graph: this segment ends with the copy; the next starts with the add, and run_step
         // launches it after the other card's copy

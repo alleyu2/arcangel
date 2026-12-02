@@ -66,6 +66,9 @@ private:
     std::unique_ptr<FastEngine> eng_[2];
     TpLink link_;
     std::vector<void *> raw_host_;  // uncached pinned host memory (host_alloc_uncached)
+    double op_ms_ = 0;               // INK_TP_TIME
+    uint64_t ops_ = 0;
+    void time_op(double ms);
     bool broken_ = false;           // a shard failed: the two are out of step
     std::vector<std::pair<void *, int>> dev_allocs_;  // (pointer, shard)
 

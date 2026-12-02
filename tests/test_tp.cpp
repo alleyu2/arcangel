@@ -80,7 +80,12 @@ template <typename E> Trace script(E & eng, int L, size_t V) {
     mark("greedy steps");
     std::vector<int> draft = seq;  // the last few drafts wrong, as rejected drafts would be
     for (int i = 8; i < N; ++i) draft[i] = (draft[i] + 17) % 50000;
-    for (int nn : {2, 4, 8, 12}) {
+    std::vector<int> nns = {2, 4, 8, 12};
+    if (std::getenv("TP_NN")) {  // debugging: another order of the check sizes
+        nns.clear();
+        for (const char * c = std::getenv("TP_NN"); *c;) { nns.push_back(std::atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
+    }
+    for (int nn : nns) {
         eng.restore(s0);
         std::vector<int> d(draft.begin(), draft.begin() + nn);
         const auto & v = eng.verify(d, L);
@@ -266,7 +271,10 @@ int main(int argc, char ** argv) {
                 std::printf("%-5s %-32s top %6d / %6d  KL %.2e\n", ok ? "ok" : "FAIL", a.label[i].c_str(), ta, tb, k);
         }
         int sdiff = 0;
-        for (size_t i = 0; i < a.sampled.size(); ++i) sdiff += a.sampled[i] != b.sampled[i];
+        for (size_t i = 0; i < a.sampled.size(); ++i) {
+            sdiff += a.sampled[i] != b.sampled[i];
+            if (a.sampled[i] != b.sampled[i]) std::printf("sampled %zu: %d / %d\n", i, a.sampled[i], b.sampled[i]);
+        }
         std::printf("%zu logit rows: %d differ in top-1 or KL >= 5e-2, max KL %.2e; sampled tokens: %d of %zu differ%s\n", a.logits.size(),
                     fails, kmax, sdiff, a.sampled.size(), sdiff ? " (a near tie can flip a sample)" : "");
         std::printf("timing          single   split\n");

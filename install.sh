@@ -357,6 +357,40 @@ missing_deps() {
   return 0
 }
 
+# the package-manager command that installs what missing_deps found (for --no-deps, which installs nothing)
+deps_cmd() {
+  local m pk=()
+  for m in "${missing[@]}"; do
+    case $distro:$m in
+      debian:oneapi-compiler) pk+=(intel-oneapi-compiler-dpcpp-cpp) ;;  # from Intel's oneAPI apt repository
+      debian:ocloc) pk+=(intel-ocloc) ;;
+      debian:level-zero) pk+=(libze1) ;;
+      debian:gpu-compute-runtime) pk+=(libze-intel-gpu1) ;;
+      fedora:oneapi-compiler) pk+=(intel-oneapi-compiler-dpcpp-cpp) ;;  # from Intel's oneAPI yum repository
+      fedora:ocloc) pk+=(intel-ocloc) ;;
+      fedora:level-zero) pk+=(oneapi-level-zero) ;;
+      fedora:gpu-compute-runtime) pk+=(intel-compute-runtime) ;;
+      fedora:python3-venv) pk+=(python3) ;;
+      arch:oneapi-compiler) pk+=(intel-oneapi-dpcpp-cpp) ;;
+      arch:ocloc|arch:gpu-compute-runtime) pk+=(intel-compute-runtime) ;;
+      arch:level-zero) pk+=(level-zero-loader) ;;
+      arch:python3|arch:python3-venv) pk+=(python) ;;
+      *) pk+=("$m") ;;
+    esac
+  done
+  have ninja || case $distro in arch) pk+=(ninja) ;; *) pk+=(ninja-build) ;; esac  # optional: faster builds
+  # shellcheck disable=SC2046
+  set -- $(printf '%s\n' "${pk[@]}" | awk '!seen[$0]++')
+  case $distro in
+    debian) echo "sudo apt-get install $*" ;;
+    fedora) echo "sudo dnf install $*" ;;
+    arch) echo "sudo pacman -S --needed $*" ;;
+  esac
+  [[ $distro != arch && " $* " == *" intel-oneapi-"* ]] &&
+    echo "    (intel-oneapi-* comes from Intel's oneAPI repository: install.sh without --no-deps adds it)"
+  return 0
+}
+
 install_deps() {
   case $distro in
     arch)
@@ -422,7 +456,8 @@ if [ ${#missing[@]} -gt 0 ]; then
 EOF
     exit 1
   fi
-  [ $deps = 1 ] || die "install them and run install.sh again (--no-deps was given)"
+  [ $deps = 1 ] || die "install them and run install.sh again (--no-deps was given):
+    $(deps_cmd)"
   echo "  ArcAngel can install them with your package manager ($distro; uses sudo, adds Intel's oneAPI repository"
   echo "  on Debian/Ubuntu/Fedora)."
   ask "Install them now?" y || die "install them and run install.sh again"

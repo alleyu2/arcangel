@@ -71,12 +71,16 @@ For the native route the installer checks and installs these (with sudo, after a
 - Linux 6.12+ with the `xe` (or `i915`) driver, and an Intel Xe2 GPU
 - Intel oneAPI DPC++/C++ compiler 2025.1 or newer (tested: 2026.0), Level Zero, and the Intel compute runtime
   with `ocloc`
-- CMake 3.24+, Python 3.10+, and 10-20 GB of disk for the model
+- CMake 3.24+ (Ninja optional, for faster builds), Python 3.10+ with venv (`python3-venv` on Debian / Ubuntu),
+  and 10-20 GB of disk for the model
+
+With `--no-deps` the installer only checks, and prints the command that installs whatever is missing.
 
 | Distribution | Native install |
 |---|---|
 | Arch, CachyOS, Omarchy, EndeavourOS | tested end to end on a B580 |
 | Ubuntu 24.04, 25.10 | packages and build tested (container, no GPU); adds Intel's oneAPI repository, and on 24.04 Intel's graphics PPA |
+| Ubuntu 26.04 | native route run on two Arc Pro B70s by a user (issue #13) |
 | Fedora 43 | packages and build tested (container, no GPU); adds Intel's oneAPI repository |
 | Debian 13 | no Intel GPU runtime packages: use the Docker route (the installer recommends it there) |
 | others | install the list above yourself, or use Docker |

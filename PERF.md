@@ -24,7 +24,9 @@ the same conditions as the table): prose 51.4 tok/s, new code 59.3 (49.6 after a
 (65.0 after 55k); prompt reading 4.4 s for 2k tokens, 107 s for 55k. See [Offload: speculative
 decoding](#offload-speculative-decoding-2026-11-30--12-01).
 
-Two cards (tensor parallel, experimental): not measured on two cards here; see [Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
+Two cards (tensor parallel, experimental), two Arc Pro B70s (a user's report, UD-Q4_K_XL, 512k): +26% on code
+(132 against 105 tok/s on one B70), +38% prompt reading (1,683 against 1,216 tok/s), +14% short prose. See
+[Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
 
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
@@ -543,6 +545,22 @@ two exchanges per layer visit (96 per token).
   at short context, 85 tok/s over the live hour at up to 98k. Probably near one B70: the 96 exchanges a token go
   through host memory there; a single-card baseline is still to be measured.
 - Exchange cost on one B580 (`test-link`): 3.3 us a hop between kernels on two queues, 5.3 us between graph segments.
+- **Two Arc Pro B70s, AM4 board, peer-to-peer working** (issue #13, v1.1.0, UD-Q4_K_XL, 8-bit KV, copy drafting
+  and DFlash2; temperature 0.6, median of 3 runs in each of two sessions):
+
+  | | one B70, 512k | two B70s, 512k | two B70s, 1M |
+  |---|---|---|---|
+  | prompt, 7,669 tokens | 1,216 tok/s | 1,683 | 1,683 |
+  | short prose, 400 tokens | 76.4 | 86.8 | 78.2 |
+  | code, 1,200 tokens | 104.9 | 132.1 | 119.7 |
+
+  No faults over ~1 h, ~12 restarts and a 320k-token prompt (931 tok/s prompt, 48.4 tok/s decode on it, the hidden
+  fact recalled). 1M decoding 9-10% slower than 512k was the allocated-context cost below, fixed 2026-12-02.
+- **Speculative checks as graph segments (2026-12-02).** With two cards the checks were submitted kernel by kernel,
+  so after each of the 96 exchanges the host submitted the next layer's kernels while the GPU waited. They are now
+  recorded at load like decode, split at the exchanges (`INK_TP_VGRAPH=0` goes back). On one B580 with both halves
+  no change (56.3 -> ~57 ms a check of 8, within noise), as expected: there the waits overlap the other half's work.
+  Not yet measured on two cards; `INK_TP_TIME=1` reports each card's own-GPU and other-card waits for that.
 
 ## KV cache
 
@@ -551,6 +569,22 @@ Selectable: `--kv-bits 8` (int8) or `4` (default in the service, 96k context); l
 int8 with one f16 scale per 32 values (q8_0-style), every slot. Accuracy vs llama.cpp unchanged (KL within
 noise of the f16 cache); decode at 30k improved 38 -> 41 tok/s (half the bytes per key). 64k fits; 32k with an
 f16 cache was the limit before. f16 source backup: `src.bak-f16kv/`.
+
+## Decode cost of the allocated context (2026-12-02)
+
+Decode and check attention split the keys into 256-key slices, a work-group per slice. The command graph is recorded
+once, so the grid covers the whole allocated cache, not the filled part: empty slices returned early but still wrote
+a placeholder partial each (a check wrote one per token in it), and the combine kernel read every slice. So the cost
+grew with `--n-ctx`, not with the conversation. Now empty slices write nothing and the combine stops at the last
+filled slice (bit-identical: the skipped partials were the ones that contributed nothing).
+
+| B580, UD-Q2_K_XL, 1,500-token prompt (`test-verify`) | 8k context | 96k context |
+|---|---|---|
+| decode step, before / after | 15.0 / 14.7 ms | 15.3 / 14.8 ms |
+| check of 8 tokens, before / after | 40.3 / 39.8 ms | 41.7 / 39.6 ms |
+
+The cost was linear in the allocated context, so it mattered most on the 24-32 GB cards' 512k-1M setups: on two Arc
+Pro B70s, 1M decoded 9-10% slower than 512k (issue #13).
 
 ## Decode profile (reference points, 2026-11-24)
 
