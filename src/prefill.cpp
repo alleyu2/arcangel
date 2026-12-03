@@ -1728,6 +1728,21 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     const Hparams & h = hp_;
     xn_ = 0;
     if (ts_on_) staged_ = true;  // the prompt scratch overwrites the hot-expert cache: refilled after the prompt
+    // drafter taps needed only for the prompt's last tap_horizon_ tokens: the whole chunks before them visit-major
+    // without taps (taps turned the grouping off for the whole prompt: an 86k prompt took 110 s with DFlash2 loaded,
+    // 83 s without), the rest as usual
+    if (tgt_feats_ && tap_horizon_ < (1 << 30)) {
+        const int end = pos0 + (int) tokens.size();
+        const int head = std::max(0, end - tap_horizon_ - pos0) / TB_ * TB_;
+        if (head > TB_ && head < (int) tokens.size()) {
+            float * feats = tgt_feats_;
+            tgt_feats_ = nullptr;
+            const std::vector<int> first(tokens.begin(), tokens.begin() + head);
+            const bool grouped = prefill_vmajor(first, pos0);
+            tgt_feats_ = feats;
+            if (grouped) return prefill(std::vector<int>(tokens.begin() + head, tokens.end()), pos0 + head);
+        }
+    }
     if (prefill_vmajor(tokens, pos0)) return logits_;
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);

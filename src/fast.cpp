@@ -1707,8 +1707,9 @@ void FastEngine::prepare_jobs() {
     jobs_only_ = false;
 }
 
-void FastEngine::enable_taps(TapCallback prefill_cb) {
+void FastEngine::enable_taps(TapCallback prefill_cb, int horizon) {
     tap_cb_ = std::move(prefill_cb);
+    tap_horizon_ = horizon;
     if (!tgt_feats_) {
         tap_cap_ = std::max(TB_, VFAST);
         tgt_feats_ = dev<float>((size_t) 4 * tap_cap_ * D);

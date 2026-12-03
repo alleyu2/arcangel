@@ -283,7 +283,7 @@ int ink_dflash2_open(void * hp, const char * dir) {
         }
         h->eng->enable_taps([d = h->dflash2.get()](const float * feats, int cap, int n, int pos0, int end) {
             if (pos0 + n + d->hp().window + 64 > end) d->inject(feats, cap, n, pos0);  // older chunks are outside its window
-        });
+        }, h->dflash2->hp().window + 64);
         for (const auto & [id, snap] : h->snaps)
             if (snap.pos == 0) h->dflash2->save(h->dflash2_snaps[id], 0);
         return (int) (h->dflash2_model->weight_bytes >> 20);

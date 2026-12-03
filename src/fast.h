@@ -78,7 +78,9 @@ public:
     // end: where this prompt read stops (pos0 of the last chunk + its n); a drafter with a sliding window can skip
     // chunks that end before its window of the first decode position
     using TapCallback = std::function<void(const float * feats_dev, int cap, int n, int pos0, int end)>;
-    void enable_taps(TapCallback prefill_cb = nullptr);
+    // horizon: the prompt's last tokens whose taps the callback needs (DFlash2: its attention window); the chunks
+    // before them are read without taps, visit-major (default: every token's)
+    void enable_taps(TapCallback prefill_cb = nullptr, int horizon = 1 << 30);
     const float * tap_feats() const { return tgt_feats_; }
     int tap_cap() const { return tap_cap_; }
     bool taps_enabled() const { return tgt_feats_ != nullptr; }
@@ -403,6 +405,7 @@ private:
     float * tgt_feats_ = nullptr;  // [4][tap_cap_][D] when taps are enabled
     int tap_cap_ = 0;
     TapCallback tap_cb_;
+    int tap_horizon_ = 1 << 30;
 
     std::vector<std::pair<const char *, sycl::event>> prof_events_;
     std::vector<std::pair<std::string, double>> prof_ms_;  // label -> total ms

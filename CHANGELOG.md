@@ -31,6 +31,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
     step).
   - The LM head of checks of 4 and 8, and of DFlash2 drafts, on the matrix units (check of 8: 1.23 -> 0.80 ms).
   - The check buffers are part of the start-up memory plan.
+- **Long prompts with DFlash2 ~25% faster**: loading the drafter turned off the grouped (visit-major) prompt path for
+  the whole prompt, though the drafter only needs the last ~2k tokens' features. The chunks before them now take the
+  grouped path (B580, 96k context, an 86k prompt: 110 -> 83 s).
 - Docker: apt retries downloads (a Launchpad PPA outage failed the nightly image build with exit code 100).
 
 - Fix: on two cards, DFlash2 no longer fails to load at large contexts (192k on two B580s, issue #15). The
