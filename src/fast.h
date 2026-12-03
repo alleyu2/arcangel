@@ -281,7 +281,18 @@ private:
     int32_t * btok_ = nullptr, * bids_ = nullptr, * bpairs_ = nullptr, * btiles_ = nullptr;
     int32_t * btiles2_ = nullptr;
     float * bxa_ = nullptr, * bxb_ = nullptr, * bprelude_ = nullptr;
-    void expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n);  // INK_DQE
+    void expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n, const float * x, float * y);  // INK_DQE
+    void bexperts(const Visit & v, int n);  // the FFN half of a prompt visit (router .. experts .. conv)
+    bool prefill_vmajor(const std::vector<int> & tokens, int pos0);  // INK_VGROUP > 1
+    // visit-major prompt: several chunks run each visit's attention half one after the other, then one expert pass
+    bool bv_pre_ = false, bv_noconv_ = false;  // bvisit: stop before the router; bexperts: no conv / residual
+    struct ChunkState { float * xa = nullptr, * xb = nullptr, * prelude = nullptr; sycl::half * store = nullptr; };
+    std::vector<ChunkState> gmstate_;  // per chunk of a group (0 = the engine's own buffers)
+    float * gmf_ = nullptr, * gmy_ = nullptr, * gmlogits_ = nullptr, * gmwts_ = nullptr;  // combined expert input / output, routing
+    int32_t * gmids_ = nullptr, * gmpairs_ = nullptr, * gmtiles_ = nullptr;
+    int gmcap_ = 0;  // tokens the combined buffers hold
+    void * ex_xh_ = nullptr;
+    size_t ex_xh_n_ = 0;
     void * ex_xg_ = nullptr, * ex_gu_ = nullptr, * ex_act_ = nullptr, * ex_dg_ = nullptr, * ex_w_ = nullptr, * ex_inv_ = nullptr;
     size_t ex_xg_n_ = 0, ex_gu_n_ = 0, ex_act_n_ = 0, ex_dg_n_ = 0, ex_w_n_ = 0, ex_inv_n_ = 0;
     int32_t * ex_off_ = nullptr, * ex_offd_ = nullptr;  // expert offsets (host copy, device)

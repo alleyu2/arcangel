@@ -514,7 +514,9 @@ sycl::event k_bconv_res(sycl::queue & q, const float * raw, const float * w, con
 }
 
 // Unpack a whole weight to fp16, row-major [rows][cols] (for the library GEMM path, INK_DQ).
-template <uint32_t T> sycl::event k_dequant(sycl::queue & q, const WRef w, int rows, int cols, sycl::half * out) {
+// (scp: the values times scp[si] * mul, e.g. an expert's scale times a power of two)
+template <uint32_t T> sycl::event k_dequant(sycl::queue & q, const WRef w, int rows, int cols, sycl::half * out, const float * scp = nullptr,
+                                            int si = 0, float mul = 1.0f) {
     constexpr int V = step_vals<T>();
     const int spr = cols / V;
     const size_t n = (size_t) rows * spr;
@@ -523,9 +525,10 @@ template <uint32_t T> sycl::event k_dequant(sycl::queue & q, const WRef w, int r
         if (i >= n) return;
         const int r = (int) (i / spr), st = (int) (i % spr);
         const q::Tabs tb;
+        const float sc = scp ? scp[si] * mul : mul;
         if constexpr (T == q::IQ1_SR) {  // its decoder's emit order spills a register buffer: store pairs directly
             auto * o = reinterpret_cast<sycl::vec<sycl::half, 2> *>(out + (size_t) r * cols);
-            step_decode_packed<T>(row_of(w, (size_t) r), st, [&](int c, float v0, float v1) { o[c / 2] = sycl::vec<sycl::half, 2>((sycl::half) v0, (sycl::half) v1); }, tb);
+            step_decode_packed<T>(row_of(w, (size_t) r), st, [&](int c, float v0, float v1) { o[c / 2] = sycl::vec<sycl::half, 2>((sycl::half) (v0 * sc), (sycl::half) (v1 * sc)); }, tb);
             return;
         }
         // the step's V values in registers, then 16-byte stores (a step's columns are [st * V, st * V + V))
@@ -533,8 +536,8 @@ template <uint32_t T> sycl::event k_dequant(sycl::queue & q, const WRef w, int r
         const int c0 = st * V;
         step_decode_packed<T>(row_of(w, (size_t) r), st, [&](int c, float v0, float v1) {
             const int k = c - c0;
-            buf[k / 8][k % 8] = (sycl::half) v0;
-            buf[k / 8][k % 8 + 1] = (sycl::half) v1;
+            buf[k / 8][k % 8] = (sycl::half) (v0 * sc);
+            buf[k / 8][k % 8 + 1] = (sycl::half) (v1 * sc);
         }, tb);
         auto * o = reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + (size_t) r * cols + c0);
         for (int k = 0; k < V / 8; ++k) o[k] = buf[k];
@@ -1287,6 +1290,18 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         }
     }
 
+    // visit-major prompt (prefill): the driver runs the experts of several chunks at once (bexperts)
+    if (bv_pre_) return;
+    bexperts(v, n);
+}
+
+// The FFN half of a prompt visit from the FFN input bf_: router, grouping, experts, then (unless bv_noconv_) the post
+// convolution and the residual into bxa_. Reads and writes the member buffers, so the visit-major driver can point
+// them at its combined (several-chunk) buffers.
+void FastEngine::bexperts(const Visit & v, int n) {
+    const Hparams & h = hp_;
+    const LayerW & L = m_.layers[v.ip];
+    const int nkv = h.n_head_kv, kvw = nkv * HD;
     // router per token, then group the (token, expert) pairs by expert into tiles of at most B tokens
     run_bmm("b_router", {bjob(L.gate_inp, bf_, D, blogits_, 256)}, n);
     {
@@ -1391,10 +1406,10 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         static const bool dqe = getenv("INK_DQE") && atoi(getenv("INK_DQE")) > 0;
         if (dqe && n >= 64 && stage_parts(L.gate_up, v.ip) <= 1 && stage_parts(L.down, v.ip) <= 1) {
             expert_lib(stage(L.gate_up, v.ip), L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, stage(L.down, v.ip),
-                       L.down_s.ok() ? L.down_s.f32() : nullptr, n);
+                       L.down_s.ok() ? L.down_s.f32() : nullptr, n, bf_, bo_);
             if (link_) xchg("bx_down", bo_, (size_t) n * D);
-            P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
-            bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
+            if (!bv_noconv_) P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
+            if (!bv_noconv_) bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
             return;
         }
 #endif
@@ -1422,8 +1437,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             });
         });
         if (link_) xchg("bx_down", bo_, (size_t) n * D);
-        P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
-        bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
+        if (!bv_noconv_) P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
+        if (!bv_noconv_) bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
         return;
     }
 
@@ -1519,8 +1534,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         });
     }
     if (link_) xchg("bx_down", bo_, (size_t) n * D);
-    P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
-    bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
+    if (!bv_noconv_) P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
+    if (!bv_noconv_) bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
 }
 
 // Prompt path, offloaded layer: copy the whole expert tensor into VRAM with the copy engine (14 GB/s on a
@@ -1711,6 +1726,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     if (pos0 + (int) tokens.size() > n_ctx_) throw std::runtime_error("prefill: context is full");
     const Hparams & h = hp_;
     xn_ = 0;
+    if (prefill_vmajor(tokens, pos0)) return logits_;
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);
         const int p0 = pos0 + (int) c0;
@@ -1785,74 +1801,224 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
 }
 
 
+// Visit-major prompt: a group of G chunks goes through each layer visit together. Each chunk runs the visit's
+// attention half (bvisit, stopping at the FFN input) with its own residual / depth-mix state, then one expert pass
+// takes all G chunks' tokens (G times the tokens per expert GEMM, each expert's weights unpacked once instead of G
+// times), then each chunk its post convolution and residual, in order. Off (INK_VGROUP <= 1) unless every layer takes
+// the library expert path; not with drafter taps, hooks or tensor parallel.
+bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
+#ifdef INK_MKL
+    static const int G = getenv("INK_VGROUP") ? atoi(getenv("INK_VGROUP")) : 1;
+    static const bool dqe = getenv("INK_DQE") && atoi(getenv("INK_DQE")) > 0;
+    const Hparams & h = hp_;
+    if (G <= 1 || !dqe || !use_xmx || tgt_feats_ || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
+    for (int ip = 0; ip < h.n_layer; ++ip)
+        if (stage_parts(m_.layers[ip].gate_up, ip) > 1 || stage_parts(m_.layers[ip].down, ip) > 1) return false;
+    const size_t TD = (size_t) TB_ * D;
+    const size_t nvec = (size_t) std::max(1, m_.schedule.n_vectors);
+    const int cap = G * TB_, nu = h.n_used;
+    if (gmstate_.empty()) gmstate_.push_back({bxa_, bxb_, bprelude_, bstore_});
+    while ((int) gmstate_.size() < G) {
+        ChunkState c;
+        c.xa = sycl::malloc_device<float>(TD, q_);
+        c.xb = sycl::malloc_device<float>(TD, q_);
+        c.prelude = sycl::malloc_device<float>(TD, q_);
+        c.store = sycl::malloc_device<sycl::half>(TD * nvec, q_);
+        if (!c.xa || !c.xb || !c.prelude || !c.store) throw std::runtime_error("visit-major prompt: out of device memory");
+        gmstate_.push_back(c);
+    }
+    if (gmcap_ < cap) {
+        for (void * p : {(void *) gmf_, (void *) gmy_, (void *) gmlogits_, (void *) gmwts_, (void *) gmids_, (void *) gmpairs_, (void *) gmtiles_})
+            if (p) sycl::free(p, q_);
+        gmf_ = sycl::malloc_device<float>((size_t) cap * D, q_);
+        gmy_ = sycl::malloc_device<float>((size_t) cap * D, q_);
+        gmlogits_ = sycl::malloc_device<float>((size_t) cap * 256, q_);
+        gmwts_ = sycl::malloc_device<float>((size_t) cap * nu, q_);
+        gmids_ = sycl::malloc_device<int32_t>((size_t) cap * nu, q_);
+        gmpairs_ = sycl::malloc_device<int32_t>((size_t) cap * nu, q_);
+        gmtiles_ = sycl::malloc_device<int32_t>(1 + 3 * ((size_t) cap * nu / 8 + h.n_expert + 1), q_);
+        if (!gmf_ || !gmy_ || !gmlogits_ || !gmwts_ || !gmids_ || !gmpairs_ || !gmtiles_) throw std::runtime_error("visit-major prompt: out of device memory");
+        gmcap_ = cap;
+    }
+    auto use = [&](int g) {
+        bxa_ = gmstate_[g].xa;
+        bxb_ = gmstate_[g].xb;
+        bprelude_ = gmstate_[g].prelude;
+        bstore_ = gmstate_[g].store;
+    };
+    const auto & vs = m_.schedule.visits;
+    for (size_t c0 = 0; c0 < tokens.size(); c0 += (size_t) cap) {
+        const int ng = (int) std::min<size_t>(G, (tokens.size() - c0 + TB_ - 1) / TB_);
+        std::vector<int> ns(ng), ps(ng);
+        int N = 0;
+        for (int g = 0; g < ng; ++g) {
+            ns[g] = (int) std::min<size_t>(TB_, tokens.size() - c0 - (size_t) g * TB_);
+            ps[g] = pos0 + (int) c0 + g * TB_;
+            N += ns[g];
+            use(g);
+            q_.memcpy(btok_, tokens.data() + c0 + (size_t) g * TB_, ns[g] * sizeof(int32_t));
+            embed(ns[g]);
+        }
+        for (size_t i = 0; i < vs.size(); ++i) {
+            for (int g = 0; g < ng; ++g) {
+                use(g);
+                bv_pre_ = true;
+                bvisit(vs[i], ns[g], ps[g]);
+                bv_pre_ = false;
+                P("b_vmaj", q_.memcpy(gmf_ + (size_t) g * TD, bf_, (size_t) ns[g] * D * sizeof(float)));
+            }
+            float * f0 = bf_, * o0 = bo_, * l0 = blogits_, * w0 = bwts_;
+            int32_t * i0 = bids_, * p0 = bpairs_, * t0 = btiles_;
+            bf_ = gmf_, bo_ = gmy_, blogits_ = gmlogits_, bwts_ = gmwts_, bids_ = gmids_, bpairs_ = gmpairs_, btiles_ = gmtiles_;
+            bv_noconv_ = true;
+            bexperts(vs[i], N);
+            bv_noconv_ = false;
+            bf_ = f0, bo_ = o0, blogits_ = l0, bwts_ = w0, bids_ = i0, bpairs_ = p0, btiles_ = t0;
+            const LayerW & L = m_.layers[vs[i].ip];
+            const int kvw = h.n_head_kv * HD;
+            for (int g = 0; g < ng; ++g) {
+                use(g);
+                float * yg = gmy_ + (size_t) g * TD;
+                P("b_conv", k_bconv_res(q_, yg, L.ffn_post_conv.f32(), hist_[vs[i].slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, ns[g]));
+                bhist("b_conv", yg, D, vs[i].slot, 2 * kvw + D, D, ns[g]);
+                if ((int) i + 1 == m_.schedule.prelude_end) P("b_prelude", q_.memcpy(bprelude_, bxa_, (size_t) ns[g] * D * sizeof(float)));
+            }
+        }
+        if (c0 + (size_t) N == tokens.size()) {  // logits for the last token: the output mix over its blocks, norm, LM head
+            const int gl = ng - 1, n = ns[gl];
+            use(gl);
+            const size_t last = (size_t) (n - 1) * D;
+            BMix a;
+            for (size_t s = 0; s < m_.schedule.out_blocks.size(); ++s) a.st[s] = bstore_ + (size_t) m_.schedule.out_blocks[s] * TD + last;
+            a.ns = (int) m_.schedule.out_blocks.size();
+            a.cur = bxa_ + last;
+            a.qw = m_.output_res_query.f32();
+            a.nq = 1;
+            a.eps = h.eps;
+            a.out[0] = f_;
+            a.normw[0] = m_.output_norm.f32();
+            P("b_out", k_bmix(q_, a, 1));
+            const W & o = m_.output;
+            if (o.ok()) run_bmm("b_head", {bjob(o, f_, D, logits_dev_, 0)}, 1);
+        }
+    }
+    use(0);
+    logits_.resize(h.n_vocab);
+    if (m_.output.ok()) q_.memcpy(logits_.data(), logits_dev_, h.n_vocab * sizeof(float)).wait();
+    else q_.wait();
+    if (h.softcap > 0.0f)
+        for (float & v : logits_) v = h.softcap * std::tanh(v / h.softcap);
+    reload_cache();
+    if (profile && !prof_events_.empty()) {
+        for (auto & [label, e] : prof_events_) {
+            const double ms = (e.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                               e.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6;
+            auto it = std::find_if(prof_ms_.begin(), prof_ms_.end(), [&](auto & p) { return p.first == label; });
+            if (it == prof_ms_.end()) prof_ms_.emplace_back(label, ms);
+            else it->second += ms;
+        }
+        prof_events_.clear();
+        ++prof_tokens_;
+    }
+    return true;
+#else
+    (void) tokens;
+    (void) pos0;
+    return false;
+#endif
+}
+
 #ifdef INK_MKL
 // Experts through unpack + library GEMM, one expert at a time (its unpacked weights stay in L2).
 // Pairs are taken in expert order (bpairs_); every buffer here is in that sorted order.
-void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n) {
+void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n, const float * x, float * y) {
     const Hparams & h = hp_;
     const int D = h.n_embd, nff = h.n_ff, nu = h.n_used, ne = h.n_expert, np = n * nu;
     auto grow = [&](void *& p, size_t & have, size_t bytes) {
         if (bytes > have) { if (p) sycl::free(p, q_); p = sycl::malloc_device(bytes, q_); have = bytes; if (!p) throw std::runtime_error("expert scratch: out of device memory"); }
     };
-    grow(ex_xg_, ex_xg_n_, (size_t) np * D * 2);
-    grow(ex_gu_, ex_gu_n_, (size_t) np * 2 * nff * 2);
-    grow(ex_act_, ex_act_n_, (size_t) np * nff * 2);
+    if (!ex_off_) ex_off_ = sycl::malloc_host<int32_t>(257, q_);
+    q_.memcpy(ex_off_, ex_offd_, (ne + 1) * sizeof(int32_t)).wait();
+    std::vector<int> o(ex_off_, ex_off_ + ne + 1);
+    // Experts in batches of about np / 8 pairs (whole experts): a batch's inputs, gate-up outputs and activations
+    // live in scratch sized for one batch, only the down outputs (fp16, read by the per-token sum) for every pair.
+    // (Was every pair's input, gate-up and activation at once: 765 MB at 4096-token chunks.)
+    static const int nbatch = getenv("INK_EXB") ? std::max(1, atoi(getenv("INK_EXB"))) : 4;
+    int max_m = 0;
+    for (int e = 0; e < ne; ++e) max_m = std::max(max_m, o[e + 1] - o[e]);
+    const int cap = std::max(max_m, (np + nbatch - 1) / nbatch);
+    std::vector<int> bounds{0};  // batch e-ranges: experts [bounds[i], bounds[i + 1])
+    for (int e = 0; e < ne; ++e)
+        if (o[e + 1] - o[bounds.back()] > cap) bounds.push_back(e);
+    bounds.push_back(ne);
+    int rows = 0;
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) rows = std::max(rows, o[bounds[i + 1]] - o[bounds[i]]);
+    grow(ex_xg_, ex_xg_n_, (size_t) rows * D * 2);
+    grow(ex_gu_, ex_gu_n_, (size_t) rows * 2 * nff * 2);
+    grow(ex_act_, ex_act_n_, (size_t) rows * nff * 2);
     grow(ex_dg_, ex_dg_n_, (size_t) np * D * 2);
     grow(ex_w_, ex_w_n_, (size_t) 2 * nff * D * 2);
     grow(ex_inv_, ex_inv_n_, (size_t) np * 4);
-    if (!ex_off_) ex_off_ = sycl::malloc_host<int32_t>(257, q_);
+    grow(ex_xh_, ex_xh_n_, (size_t) n * D * 2);
+    sycl::half * xh = (sycl::half *) ex_xh_;
     sycl::half * xg = (sycl::half *) ex_xg_, * act = (sycl::half *) ex_act_, * wsl = (sycl::half *) ex_w_;
     sycl::half * gu = (sycl::half *) ex_gu_, * dg = (sycl::half *) ex_dg_;
-    int32_t * inv = (int32_t *) ex_inv_, * off = ex_off_;
+    int32_t * inv = (int32_t *) ex_inv_;
     const int32_t * pairs = bpairs_, * ids = bids_;
-    const float * x = bf_, * wts = bwts_;
+    const float * wts = bwts_;
     // fp16 scratch: the raw IQ1/Q2 products are ~1/scale (1e4-1e5) times the true values and overflow fp16, so the
     // GEMM inputs carry the per-expert scale times K (a power of two) and the outputs are K times the true values
     constexpr float K = 256.0f, iK = 1.0f / 256.0f;
-    // the offsets come from the grouping (ex_off_); gather the pairs' activations in that order
-    P("b_gather", q_.parallel_for(sycl::range<2>(np, D / 8), [=](sycl::id<2> id) {
-        const int s = (int) id[0], c = (int) id[1] * 8, pr = pairs[s];
-        if (c == 0) inv[pr] = s;
-        const float * xr = x + (size_t) (pr / nu) * D + c;
-        const float sc = gs ? gs[ids[pr]] * K : 1.0f;
-        sycl::vec<sycl::half, 8> v;
-        for (int k = 0; k < 8; ++k) v[k] = (sycl::half) (xr[k] * sc);
-        *(sycl::vec<sycl::half, 8> *) (xg + (size_t) s * D + c) = v;
-    }));
-    q_.memcpy(off, ex_offd_, (ne + 1) * sizeof(int32_t)).wait();
-    std::vector<int> o(off, off + ne + 1);
-    using namespace oneapi::mkl;
-    auto wsub = [](const W & w, size_t r0) { WRef r = wref(w); r.p += r0 * r.rb; r.a += r0 * r.arb; r.a2 += r0 * r.arb2; return r; };
-    for (int e = 0; e < ne; ++e) {
-        const int m = o[e + 1] - o[e];
-        if (!m) continue;
-        dispatch_type(wg.ktype, [&](auto tag) { P("b_gu_dq", k_dequant<decltype(tag)::value>(q_, wsub(wg, (size_t) e * 2 * nff), 2 * nff, D, wsl)); });
-        P("b_gate_up", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, m, 2 * nff, D, sycl::half(1.0f), xg + (size_t) o[e] * D, D,
-                                             wsl, D, sycl::half(0.0f), gu + (size_t) o[e] * 2 * nff, 2 * nff));
-    }
     const float beta = h.situ_beta, lb = h.situ_lb;
     using H8 = sycl::vec<sycl::half, 8>;
-    P("b_situ", q_.parallel_for(sycl::range<2>(np, nff / 8), [=](sycl::id<2> id) {  // 8 values a work-item: 16-byte accesses
-        const int s = (int) id[0], i = (int) id[1] * 8;
-        const int ex = ids[pairs[s]];
-        const float ug = gs ? iK : 1.0f, od = ds ? ds[ex] * K : 1.0f;
-        const H8 g8 = *(const H8 *) (gu + (size_t) s * 2 * nff + i), u8 = *(const H8 *) (gu + (size_t) s * 2 * nff + nff + i);
-        H8 o8;
-        for (int k = 0; k < 8; ++k) {
-            const float gg = (float) g8[k] * ug, uu = (float) u8[k] * ug;
-            const float a = beta * sycl::tanh(gg / beta) * sigmoidf(gg);
-            o8[k] = (sycl::half) (a * (lb > 0.0f ? lb * sycl::tanh(uu / lb) : uu) * od);
-        }
-        *(H8 *) (act + (size_t) s * nff + i) = o8;
+    using namespace oneapi::mkl;
+    auto wsub = [](const W & w, size_t r0) { WRef r = wref(w); r.p += r0 * r.rb; r.a += r0 * r.arb; r.a2 += r0 * r.arb2; return r; };
+    // the tokens' inputs in fp16 once; the gathers copy rows of it (the expert scale x K rides on the gate-up weights)
+    P("b_gather", q_.parallel_for(sycl::range<1>((size_t) n * D / 8), [=](sycl::id<1> id) {
+        const float * xr = x + id[0] * 8;
+        H8 v;
+        for (int k = 0; k < 8; ++k) v[k] = (sycl::half) xr[k];
+        *(H8 *) (xh + id[0] * 8) = v;
     }));
-    for (int e = 0; e < ne; ++e) {
-        const int m = o[e + 1] - o[e];
+    for (size_t bi = 0; bi + 1 < bounds.size(); ++bi) {
+        const int e0 = bounds[bi], e1 = bounds[bi + 1], s0 = o[e0], m = o[e1] - s0;
         if (!m) continue;
-        dispatch_type(wd.ktype, [&](auto tag) { P("b_dn_dq", k_dequant<decltype(tag)::value>(q_, wsub(wd, (size_t) e * D), D, nff, wsl)); });
-        P("b_down", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, m, D, nff, sycl::half(1.0f), act + (size_t) o[e] * nff, nff,
-                                          wsl, nff, sycl::half(0.0f), dg + (size_t) o[e] * D, D));
+        // the batch's pairs' activations, in pair (expert) order
+        P("b_gather", q_.parallel_for(sycl::range<2>(m, D / 8), [=](sycl::id<2> id) {
+            const int s = s0 + (int) id[0], c = (int) id[1] * 8, pr = pairs[s];
+            if (c == 0) inv[pr] = s;
+            *(H8 *) (xg + (size_t) (s - s0) * D + c) = *(const H8 *) (xh + (size_t) (pr / nu) * D + c);
+        }));
+        for (int e = e0; e < e1; ++e) {
+            const int me = o[e + 1] - o[e];
+            if (!me) continue;
+            dispatch_type(wg.ktype, [&](auto tag) {
+                P("b_gu_dq", k_dequant<decltype(tag)::value>(q_, wsub(wg, (size_t) e * 2 * nff), 2 * nff, D, wsl, gs, e, gs ? K : 1.0f));
+            });
+            P("b_gate_up", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, me, 2 * nff, D, sycl::half(1.0f), xg + (size_t) (o[e] - s0) * D, D,
+                                                 wsl, D, sycl::half(0.0f), gu + (size_t) (o[e] - s0) * 2 * nff, 2 * nff));
+        }
+        P("b_situ", q_.parallel_for(sycl::range<2>(m, nff / 8), [=](sycl::id<2> id) {  // 8 values a work-item: 16-byte accesses
+            const int r = (int) id[0], i = (int) id[1] * 8;
+            const int ex = ids[pairs[s0 + r]];
+            const float ug = gs ? iK : 1.0f, od = ds ? ds[ex] * K : 1.0f;
+            const H8 g8 = *(const H8 *) (gu + (size_t) r * 2 * nff + i), u8 = *(const H8 *) (gu + (size_t) r * 2 * nff + nff + i);
+            H8 o8;
+            for (int k = 0; k < 8; ++k) {
+                const float gg = (float) g8[k] * ug, uu = (float) u8[k] * ug;
+                const float a = beta * sycl::tanh(gg / beta) * sigmoidf(gg);
+                o8[k] = (sycl::half) (a * (lb > 0.0f ? lb * sycl::tanh(uu / lb) : uu) * od);
+            }
+            *(H8 *) (act + (size_t) r * nff + i) = o8;
+        }));
+        for (int e = e0; e < e1; ++e) {
+            const int me = o[e + 1] - o[e];
+            if (!me) continue;
+            dispatch_type(wd.ktype, [&](auto tag) { P("b_dn_dq", k_dequant<decltype(tag)::value>(q_, wsub(wd, (size_t) e * D), D, nff, wsl)); });
+            P("b_down", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, me, D, nff, sycl::half(1.0f), act + (size_t) (o[e] - s0) * nff, nff,
+                                              wsl, nff, sycl::half(0.0f), dg + (size_t) o[e] * D, D));
+        }
     }
-    float * y = bo_;
     P("b_down", q_.parallel_for(sycl::range<2>(n, D), [=](sycl::id<2> id) {
         const int t = (int) id[0], c = (int) id[1];
         float acc = 0.0f;
