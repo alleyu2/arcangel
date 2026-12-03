@@ -38,6 +38,11 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
+option(INK_MKL "Prompt GEMMs through oneMKL (experimental)" OFF)
+if(INK_MKL)
+  target_compile_definitions(inkcore PUBLIC INK_MKL)
+  target_link_libraries(inkcore PUBLIC mkl_sycl_blas mkl_intel_ilp64 mkl_sequential mkl_core)
+endif()
 
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
@@ -108,3 +113,6 @@ target_link_libraries(bench-prefill PRIVATE inkcore)
 # C API for the serving layer
 add_library(inkling SHARED src/capi.cpp)
 target_link_libraries(inkling PRIVATE inkcore)
+
+add_executable(prefill-logits tools/prefill_logits.cpp)
+target_link_libraries(prefill-logits PRIVATE inkcore)

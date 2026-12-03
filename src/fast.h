@@ -271,6 +271,19 @@ private:
     int32_t * btok_ = nullptr, * bids_ = nullptr, * bpairs_ = nullptr, * btiles_ = nullptr;
     int32_t * btiles2_ = nullptr;
     float * bxa_ = nullptr, * bxb_ = nullptr, * bprelude_ = nullptr;
+    void expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n);  // INK_DQE
+    void * ex_xg_ = nullptr, * ex_gu_ = nullptr, * ex_act_ = nullptr, * ex_dg_ = nullptr, * ex_w_ = nullptr, * ex_inv_ = nullptr;
+    size_t ex_xg_n_ = 0, ex_gu_n_ = 0, ex_act_n_ = 0, ex_dg_n_ = 0, ex_w_n_ = 0, ex_inv_n_ = 0;
+    int32_t * ex_off_ = nullptr, * ex_offd_ = nullptr;  // expert offsets (host copy, device)
+    sycl::half * kvp_ = nullptr;  // prompt attention: the chunk's K/V window in fp16, packed for the matrix units
+    size_t kvp_n_ = 0;
+    sycl::half * bt_ = nullptr;  // prompt attention: relative-bias table [tok][head][dist]
+    size_t bt_n_ = 0, bth_n_ = 0;
+    sycl::half * bth_ = nullptr;  // fp16 copies of rf and rb for the bias GEMM
+    sycl::half * dq_w_ = nullptr, * dq_x_ = nullptr;  // INK_DQ: unpacked weight and fp16 activations
+    size_t dq_wn_ = 0, dq_xn_ = 0;
+    const float * dq_xsrc_ = nullptr, * dq_x2src_ = nullptr;
+    int dq_split_ = 0, dq_cols_ = 0;
     sycl::half * bstore_ = nullptr;  // prompt path: the depth-mix states, f16
     float * bin_ = nullptr, * binn_ = nullptr, * bnin_ = nullptr, * bctl_ = nullptr, * bmsg_ = nullptr, * bmsgn_ = nullptr;
     float * bgain_ = nullptr, * bforget_ = nullptr, * bg_ = nullptr, * bproj_ = nullptr, * bq_ = nullptr, * br_ = nullptr;

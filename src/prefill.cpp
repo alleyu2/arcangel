@@ -8,6 +8,10 @@
 #include "kernels.h"
 #include "quant.h"
 
+#ifdef INK_MKL
+#include <oneapi/mkl.hpp>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,8 +24,14 @@ namespace ink {
 namespace {
 
 constexpr int B = 8;    // tokens per sub-group in the batched matrix-vector kernel
-constexpr int QB = 16;  // query tokens per attention work-group
-constexpr int KT = 32;  // keys per attention tile
+#ifndef INK_QB
+#define INK_QB 16
+#endif
+constexpr int QB = INK_QB;  // query tokens per attention work-group
+#ifndef INK_KT
+#define INK_KT 32
+#endif
+constexpr int KT = INK_KT;  // keys per attention tile
 constexpr int MAXR = 4 * QB;  // attention rows per work-group (ratio x QB)
 
 template <uint32_t T> sycl::event k_bmm(sycl::queue & q, const BJobs J, int total_rows, int ntok) {
@@ -462,6 +472,45 @@ sycl::event k_bconv_res(sycl::queue & q, const float * raw, const float * w, con
     });
 }
 
+// Unpack a whole weight to fp16, row-major [rows][cols] (for the library GEMM path, INK_DQ).
+template <uint32_t T> sycl::event k_dequant(sycl::queue & q, const WRef w, int rows, int cols, sycl::half * out) {
+    constexpr int V = step_vals<T>();
+    const int spr = cols / V;
+    const size_t n = (size_t) rows * spr;
+    return q.parallel_for(sycl::range<1>((n + 255) / 256 * 256), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        if (i >= n) return;
+        const int r = (int) (i / spr), st = (int) (i % spr);
+        const q::Tabs tb;
+        if constexpr (T == q::IQ1_SR) {  // its decoder's emit order spills a register buffer: store pairs directly
+            auto * o = reinterpret_cast<sycl::vec<sycl::half, 2> *>(out + (size_t) r * cols);
+            step_decode_packed<T>(row_of(w, (size_t) r), st, [&](int c, float v0, float v1) { o[c / 2] = sycl::vec<sycl::half, 2>((sycl::half) v0, (sycl::half) v1); }, tb);
+            return;
+        }
+        // the step's V values in registers, then 16-byte stores (a step's columns are [st * V, st * V + V))
+        sycl::vec<sycl::half, 8> buf[V / 8];
+        const int c0 = st * V;
+        step_decode_packed<T>(row_of(w, (size_t) r), st, [&](int c, float v0, float v1) {
+            const int k = c - c0;
+            buf[k / 8][k % 8] = (sycl::half) v0;
+            buf[k / 8][k % 8 + 1] = (sycl::half) v1;
+        }, tb);
+        auto * o = reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + (size_t) r * cols + c0);
+        for (int k = 0; k < V / 8; ++k) o[k] = buf[k];
+    });
+}
+
+// x[t][c] (stride xs, columns >= split from x2) -> xh[t][c] fp16, dense.
+sycl::event k_tohalf(sycl::queue & q, const float * x, const float * x2, int split, size_t xs, int ntok, int cols, sycl::half * xh) {
+    const size_t n = (size_t) ntok * cols;
+    return q.parallel_for(sycl::range<1>((n + 255) / 256 * 256), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        if (i >= n) return;
+        const int t = (int) (i / cols), c = (int) (i % cols);
+        xh[i] = (sycl::half) (c < split ? x[(size_t) t * xs + c] : x2[(size_t) t * xs + c - split]);
+    });
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------
@@ -470,17 +519,44 @@ void FastEngine::run_bmm(const char * label, const std::vector<BJob> & js, int n
     std::vector<uint32_t> order;
     for (const BJob & j : js)
         if (std::find(order.begin(), order.end(), j.type) == order.end()) order.push_back(j.type);
+#ifdef INK_MKL
+    static const int dq_min = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : 0;  // library GEMM from this many tokens (0: off)
+    const auto lib = [&](const BJob & j) {
+        if (dq_min <= 0 || ntok < dq_min || !use_xmx || j.cols % 8) return false;
+        int v = 0;
+        dispatch_type(j.type, [&](auto tag) { v = step_vals<decltype(tag)::value>(); });
+        return j.cols % v == 0 && v % 8 == 0;
+    };
+    for (const BJob & j : js) {
+        if (!lib(j)) continue;
+        const size_t wn = (size_t) j.rows * j.cols, xn = (size_t) ntok * j.cols;
+        if (wn > dq_wn_) { if (dq_w_) sycl::free(dq_w_, q_); dq_w_ = sycl::malloc_device<sycl::half>(wn, q_); dq_wn_ = wn; if (!dq_w_) throw std::runtime_error("dequant scratch: out of device memory"); }
+        if (xn > dq_xn_) { if (dq_x_) sycl::free(dq_x_, q_); dq_x_ = sycl::malloc_device<sycl::half>(xn, q_); dq_xn_ = xn; if (!dq_x_) throw std::runtime_error("dequant scratch: out of device memory"); }
+        if (j.x != dq_xsrc_ || j.x2 != dq_x2src_ || j.split != dq_split_ || j.cols != dq_cols_) {
+            P(label, k_tohalf(q_, j.x, j.x2, j.split, j.xs, ntok, j.cols, dq_x_));
+            dq_xsrc_ = j.x; dq_x2src_ = j.x2; dq_split_ = j.split; dq_cols_ = j.cols;
+        }
+        dispatch_type(j.type, [&](auto tag) { P(label, k_dequant<decltype(tag)::value>(q_, j.w, j.rows, j.cols, dq_w_)); });
+        using namespace oneapi::mkl;
+        P(label, blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, ntok, j.rows, j.cols, 1.0f, dq_x_, j.cols,
+                                       dq_w_, j.cols, 0.0f, j.y, (int64_t) j.ys));
+    }
+    dq_xsrc_ = nullptr;
+#else
+    const auto lib = [](const BJob &) { return false; };
+#endif
     for (uint32_t t : order) {
         BJobs g;
         int rows = 0;
         const bool xm = use_xmx && ntok >= 8;
         for (BJob j : js) {
-            if (j.type != t) continue;
+            if (j.type != t || lib(j)) continue;
             if (g.n == 8) throw std::runtime_error("run_bmm: too many jobs of one format");
             j.row0 = rows;
             rows += xm ? (j.rows + XR - 1) / XR * XR : j.rows;  // XMX tiles: every job starts on a tile boundary
             g.j[g.n++] = j;
         }
+        if (g.n == 0) continue;
         dispatch_type(t, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             P(label, xm ? k_xmm<T>(q_, g, rows, ntok) : k_bmm<T>(q_, g, rows, ntok));
@@ -581,7 +657,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             c.forget[k] = bforget_ + k * TD;
             c.out[k] = bctl_ + k * TD;
         }
-        P("b_ctl", k_bctl(q_, c, n));
+        P("b_ctlk", k_bctl(q_, c, n));
         BNorm nm;
         nm.n = 3;
         nm.eps = h.eps;
@@ -690,12 +766,103 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         const float scale = 1.0f / std::sqrt((float) HD);
         const int nqb = (n + QB - 1) / QB;
         const int rows = ratio * QB;
+        // relative-position bias as a table, bt[tok][head][dist] = rf[tok][head] . rb[dist], computed once per chunk
+        // (the attention kernel then reads one value per score instead of a 16-term product from local memory)
+        static const bool use_bt = !getenv("INK_BT") || atoi(getenv("INK_BT")) != 0;
+        sycl::half * bt = nullptr;
+        if (use_bt && use_xmx && n_rel <= 16) {
+            const size_t need = (size_t) TB_ * nh * extent;
+            if (need > bt_n_) { if (bt_) sycl::free(bt_, q_); bt_ = sycl::malloc_device<sycl::half>(need, q_); bt_n_ = need; if (!bt_) throw std::runtime_error("bias table: out of device memory"); }
+            bt = bt_;
+            const int nhh = nh;
+#ifdef INK_MKL
+            if (n_rel == 16) {  // bt = rf (n*nh x 16) . rb^T (16 x extent), on the matrix units
+                const size_t na = (size_t) n * nh * 16, nb = (size_t) extent * 16;
+                if (na + nb > bth_n_) { if (bth_) sycl::free(bth_, q_); bth_ = sycl::malloc_device<sycl::half>(na + nb, q_); bth_n_ = na + nb; if (!bth_) throw std::runtime_error("bias table: out of device memory"); }
+                sycl::half * ah = bth_, * bh = bth_ + na;
+                P("b_bias", q_.parallel_for(sycl::range<1>(na + nb), [=](sycl::id<1> i) {
+                    ah[i] = (sycl::half) (i < na ? rf[i] : rb[i - na]);
+                }));
+                using namespace oneapi::mkl;
+                P("b_bias", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) n * nh, extent, 16, sycl::half(1.0f), ah, 16,
+                                                  bh, 16, sycl::half(0.0f), bt, extent));
+            } else
+#endif
+            P("b_bias", q_.parallel_for(sycl::range<2>((size_t) n * nh, (extent + 7) / 8), [=](sycl::id<2> id) {
+                const size_t th = id[0];
+                const int d0 = (int) id[1] * 8;
+                float a[16];
+                for (int e = 0; e < 16; ++e) a[e] = e < n_rel ? rf[th * n_rel + e] : 0.0f;
+                sycl::vec<sycl::half, 8> o;
+                for (int k = 0; k < 8; ++k) {
+                    const int d = d0 + k;
+                    float acc = 0.0f;
+                    if (d < extent)
+                        for (int e = 0; e < 16; ++e) acc += e < n_rel ? a[e] * rb[(size_t) n_rel * d + e] : 0.0f;
+                    o[k] = (sycl::half) acc;
+                }
+                if (d0 + 8 <= extent) *(sycl::vec<sycl::half, 8> *) (bt + th * extent + d0) = o;
+                else
+                    for (int k = 0; k < 8 && d0 + k < extent; ++k) bt[th * extent + d0 + k] = o[k];
+                (void) nhh;
+            }));
+        }
+        // the chunk's K/V window dequantized once into fp16, in the matrix units' packed layouts (K: dim pairs x keys x 2,
+        // V: key pairs x dims x 2), read by the kernel straight from global memory (mostly L2). Before, every query
+        // block dequantized each key itself into local memory (~65 times a key in the sliding-window layers): the
+        // kernel's largest cost. Off past 16k keys (full attention deep in a long prompt keeps the staging).
+        static const bool use_kvp = !getenv("INK_KVP") || atoi(getenv("INK_KVP")) != 0;
+        const int kbase = swa ? std::max(0, pos0 - n_swa + 1) : 0, kend = pos0 + n - 1;
+        const int kstride = (kend - kbase + 1 + KT - 1) / KT * KT;
+        sycl::half * kp = nullptr, * vp = nullptr;
+        if (use_kvp && use_xmx && rows % 8 == 0 && kstride <= 16384 + 2 * KT) {
+            const size_t need = (size_t) 2 * nkv * HD * kstride;
+            if (need > kvp_n_) {
+                if (kvp_) sycl::free(kvp_, q_);
+                kvp_ = sycl::malloc_device<sycl::half>(need, q_);
+                kvp_n_ = need;
+                if (!kvp_) throw std::runtime_error("prompt attention: out of device memory");
+            }
+            kp = kvp_;
+            vp = kvp_ + (size_t) nkv * HD * kstride;
+            P("b_kvpack", q_.parallel_for(sycl::range<3>(nkv, kstride / 2, HD / 8), [=](sycl::id<3> id) {
+                const int kvh = (int) id[0], i = 2 * (int) id[1], d8 = (int) id[2] * 8;
+                auto get = [&](const int8_t * c, const sycl::half * sc, int k, float * out) {
+                    if (k > kend) {
+                        for (int e = 0; e < 8; ++e) out[e] = 0.0f;
+                        return;
+                    }
+                    const size_t o = ((size_t) kvh * kvlen + (ring ? k % ring : k)) * HD + d8;
+                    kv_get<8>(c, kv4, o, out);
+                    const float d = (float) sc[o / 32];
+                    for (int e = 0; e < 8; ++e) out[e] *= d;
+                };
+                float k0[8], k1[8], v0[8], v1[8];
+                get(kc, ksc, kbase + i, k0);
+                get(kc, ksc, kbase + i + 1, k1);
+                get(vc, vsc, kbase + i, v0);
+                get(vc, vsc, kbase + i + 1, v1);
+                // K: element (d, key) at ((kvh * HD / 2 + d / 2) * kstride + key) * 2 + d % 2
+                for (int e = 0; e < 8; e += 2)
+                    *(sycl::vec<sycl::half, 4> *) (kp + (((size_t) kvh * (HD / 2) + (d8 + e) / 2) * kstride + i) * 2) =
+                        sycl::vec<sycl::half, 4>((sycl::half) k0[e], (sycl::half) k0[e + 1], (sycl::half) k1[e], (sycl::half) k1[e + 1]);
+                // V: element (key, d) at ((kvh * kstride / 2 + key / 2) * HD + d) * 2 + key % 2
+                sycl::vec<sycl::half, 16> w;
+                for (int e = 0; e < 8; ++e) {
+                    w[2 * e] = (sycl::half) v0[e];
+                    w[2 * e + 1] = (sycl::half) v1[e];
+                }
+                *(sycl::vec<sycl::half, 16> *) (vp + (((size_t) kvh * (kstride / 2) + i / 2) * HD + d8) * 2) = w;
+            }));
+        }
         if (use_xmx && rows % 8 == 0) {
         // XMX version: S = Q K^T and O += P V on the matrix units, softmax and bias on the vector units. The
         // queries (as A fragments) and the output accumulators stay in registers for the whole key loop; the
         // output is rescaled in place with joint_matrix_apply, so shared memory holds only the K/V tile and the
         // scores (about 29 KB, four work-groups per Xe-core).
         const int mt = rows / 8;  // 8-row tiles
+        static const int skip_env = getenv("INK_ATT_SKIP") ? atoi(getenv("INK_ATT_SKIP")) : 0;  // developer aid: 1 staging, 2 QK, 4 softmax, 8 PV
+        const int skip = skip_env;
         constexpr int PVT = MAXR / 8 * (HD / 16) / RPG;  // output tiles per sub-group (at most)
         P("b_attn", q_.submit([&](sycl::handler & cgh) {
             // Q staging, then [K^T | V] with aligned stores of packed XMX operands.
@@ -736,11 +903,14 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                     sL[r] = 0.0f;
                 }
                 sycl::group_barrier(grp);
-                const bool qk = sgid < mt * (KT / 16);
-                const int qm = sgid / (KT / 16), qn = sgid % (KT / 16);
-                xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> qa[HD / 16];
-                if (qk)
-                    for (int kk = 0; kk < HD / 16; ++kk) xmx::joint_matrix_load(sg, qa[kk], pKV + qm * 8 * HD + kk * 16, HD);
+                // score tiles (8 rows x 16 keys) owned by this sub-group: tl = sgid + i * RPG
+                constexpr int QKT = (MAXR / 8 * (KT / 16) + RPG - 1) / RPG;
+                xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> qa[QKT][HD / 16];
+                for (int i = 0; i < QKT; ++i) {
+                    const int tl = sgid + i * RPG;
+                    if (tl < mt * (KT / 16))
+                        for (int kk = 0; kk < HD / 16; ++kk) xmx::joint_matrix_load(sg, qa[i][kk], pKV + (tl / (KT / 16)) * 8 * HD + kk * 16, HD);
+                }
                 xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[PVT];
                 for (int i = 0; i < PVT; ++i) xmx::joint_matrix_fill(sg, acc[i], 0.0f);
                 sycl::group_barrier(grp);
@@ -755,8 +925,20 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                     for (int e = 0; e < 8; ++e) out[e] = (sycl::half) (values[e] * d);
                     return out;
                 };
-                for (int kt = klo; kt <= plast; kt += KT) {
+                // packed window: tiles aligned to KT from kbase (the extra keys before klo are masked like any other)
+                const sycl::half * gK = kp ? kp + (size_t) kvh * HD * kstride : nullptr, * gV = vp ? vp + (size_t) kvh * HD * kstride : nullptr;
+                for (int kt = kp ? kbase + (klo - kbase) / KT * KT : klo; kt <= plast; kt += KT) {
+                    // packed window: the tile is a straight copy (K: HD / 2 rows of 2 KT halves; V: KT x HD contiguous)
+                    if (kp && !(skip & 1)) {
+                        for (int i = t; i < HD / 2 * (2 * KT / 8); i += WG) {
+                            const int row = i / (2 * KT / 8), c8 = i % (2 * KT / 8) * 8;
+                            *(Half8 *) &kv[row * 2 * KT + c8] = *(const Half8 *) (gK + (size_t) row * 2 * kstride + (size_t) (kt - kbase) * 2 + c8);
+                        }
+                        const Half8 * vsrc = (const Half8 *) (gV + (size_t) (kt - kbase) * HD);
+                        for (int i = t; i < KT * HD / 8; i += WG) *(Half8 *) &kv[HD * KT + 8 * i] = vsrc[i];
+                    }
                     // Pack adjacent K-operand elements for XMX as we stage them, instead of repacking at each load.
+                    if (!(skip & 1) && !kp)
                     for (int i = t; i < KT * HD / 8; i += WG) {
                         const int j = i % KT, d8 = (i / KT) * 8;
                         const int k = kt + j;
@@ -770,6 +952,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                                 sycl::vec<sycl::half, 2>(values[e], values[e + 1]);
                     }
                     // V is packed in consecutive key pairs; each thread stores eight interleaved dimensions.
+                    if (!(skip & 1) && !kp)
                     for (int i = t; i < KT * HD / 16; i += WG) {
                         const int j = 2 * (i / (HD / 8)), d8 = (i % (HD / 8)) * 8;
                         Half8 v0(0.0f), v1(0.0f);
@@ -789,51 +972,66 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                     const int dlo = sycl::max(0, pfirst - (kt + KT - 1));
                     const bool bias = dlo < extent;
                     const bool unmasked = !swa && !bias && nu == QB && kt + KT - 1 <= pfirst;
-                    if (bias)
+                    if (bias && !bt)
                         for (int i = t; i < (QB + KT) * 16; i += WG) {
                             const int dist = dlo + i / 16, e = i % 16;
                             sRB[i] = dist < extent && e < n_rel ? rb[e + n_rel * dist] : 0.0f;
                         }
                     sycl::group_barrier(grp);
-                    if (qk) {  // S tile (qm, qn): 8 rows x 16 keys
+                    for (int i = 0; i < QKT; ++i) {  // S tile (qm, qn): 8 rows x 16 keys
+                        const int tl = sgid + i * RPG;
+                        if (tl >= mt * (KT / 16) || (skip & 2)) break;
+                        const int qm = tl / (KT / 16), qn = tl % (KT / 16);
                         xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> sc;
                         xmx::joint_matrix_fill(sg, sc, 0.0f);
                         for (int kk = 0; kk < HD / 16; ++kk) {
                             xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
                             xmx::joint_matrix_load(sg, mb, pKT + kk * 16 * KT + qn * 32, 2 * KT);
-                            xmx::joint_matrix_mad(sg, sc, qa[kk], mb, sc);
+                            xmx::joint_matrix_mad(sg, sc, qa[i][kk], mb, sc);
                         }
                         xmx::joint_matrix_store(sg, sc, pS + qm * 8 * KT + qn * 16, KT, xmx::layout::row_major);
                     }
                     sycl::group_barrier(grp);
                     // per row (a sub-group, two keys per lane): bias, mask, online softmax
-                    for (int r = sgid; r < rows; r += RPG) {
+                    for (int r = sgid; r < rows && !(skip & 4); r += RPG) {
                         const int u = r % QB, p = pos0 + tq0 + u;
-                        float sv[2];
-                        for (int e2 = 0; e2 < 2; ++e2) {
-                            const int j = 2 * lane + e2, k = kt + j;
+                        constexpr int KPL = KT / SG;  // keys per lane
+                        float sv[KPL];
+                        #pragma unroll
+                        for (int e2 = 0; e2 < KPL; ++e2) {
+                            const int j = KPL * lane + e2, k = kt + j;
                             float sx = -INFINITY;
                             if (unmasked) sx = sS[r * KT + j];
                             else if (u < nu && k <= p && (!swa || p - k < n_swa)) {
                                 sx = sS[r * KT + j];
                                 const int dist = p - k;
-                                if (dist < extent)
-                                    for (int e = 0; e < n_rel; ++e) sx += sRB[(dist - dlo) * 16 + e] * sR[r * 16 + e];
+                                if (dist < extent) {
+                                    if (bt) sx += (float) bt[((size_t) (tq0 + u) * nh + h0 + r / QB) * extent + dist];
+                                    else
+                                        for (int e = 0; e < n_rel; ++e) sx += sRB[(dist - dlo) * 16 + e] * sR[r * 16 + e];
+                                }
                             }
                             sv[e2] = sx;
                         }
-                        const float mx = sycl::reduce_over_group(sg, sycl::fmax(sv[0], sv[1]), sycl::maximum<float>());
+                        float lmx = sv[0];
+                        #pragma unroll
+                        for (int e2 = 1; e2 < KPL; ++e2) lmx = sycl::fmax(lmx, sv[e2]);
+                        const float mx = sycl::reduce_over_group(sg, lmx, sycl::maximum<float>());
                         const float mo = sM[r];
                         const float mn = sycl::fmax(mo, mx);
-                        float p0 = 0.0f, p1 = 0.0f, al = 1.0f;
+                        float pv[KPL], al = 1.0f, ps = 0.0f;
+                        #pragma unroll
+                        for (int e2 = 0; e2 < KPL; ++e2) pv[e2] = 0.0f;
                         if (mn != -INFINITY) {
-                            p0 = sv[0] == -INFINITY ? 0.0f : sycl::exp(sv[0] - mn);
-                            p1 = sv[1] == -INFINITY ? 0.0f : sycl::exp(sv[1] - mn);
+                            #pragma unroll
+                            for (int e2 = 0; e2 < KPL; ++e2) pv[e2] = sv[e2] == -INFINITY ? 0.0f : sycl::exp(sv[e2] - mn);
                             al = mo == -INFINITY ? 0.0f : sycl::exp(mo - mn);
                         }
-                        const float rs = sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
-                        sP[r * KT + 2 * lane] = (sycl::half) p0;
-                        sP[r * KT + 2 * lane + 1] = (sycl::half) p1;
+                        #pragma unroll
+                        for (int e2 = 0; e2 < KPL; ++e2) ps += pv[e2];
+                        const float rs = sycl::reduce_over_group(sg, ps, sycl::plus<float>());
+                        #pragma unroll
+                        for (int e2 = 0; e2 < KPL; ++e2) sP[r * KT + KPL * lane + e2] = (sycl::half) pv[e2];
                         if (lane == 0) {
                             sL[r] = sL[r] * al + rs;
                             sM[r] = mn;
@@ -844,7 +1042,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                     // O = O * alpha + P V, in registers: tiles tl = sgid + i * RPG of (rows / 8) x (HD / 16)
                     for (int i = 0; i < PVT; ++i) {
                         const int tl = sgid + i * RPG;
-                        if (tl >= mt * (HD / 16)) break;
+                        if (tl >= mt * (HD / 16) || (skip & 8)) break;
                         const int m = tl / (HD / 16), nn = tl % (HD / 16);
                         xi::joint_matrix_apply(sg, acc[i], [&](float & x, size_t row, size_t) { x *= sA[m * 8 + (int) row]; });
                         for (int kk = 0; kk < KT; kk += 16) {
@@ -884,6 +1082,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         }));
         } else
         P("b_attn", q_.submit([&](sycl::handler & cgh) {
+            constexpr int KT = 32;  // this kernel's softmax takes two keys a lane
             sycl::local_accessor<float, 1> sQ(MAXR * HD, cgh);
             sycl::local_accessor<float, 1> sR(MAXR * 16, cgh);
             sycl::local_accessor<float, 1> sK(KT * HD, cgh);
@@ -1036,7 +1235,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             c.gain[0] = bgain_;
             c.forget[0] = bforget_;
             c.out[0] = bctl_;
-            P("b_ctl", k_bctl(q_, c, n));
+            P("b_ctlk", k_bctl(q_, c, n));
             BNorm nm;
             nm.n = 1;
             nm.eps = h.eps;
@@ -1078,26 +1277,41 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         }));
         int32_t * pairs = bpairs_, * tiles = btiles_;
         const int tsz = use_xmx ? GT : B;
+        if (!ex_offd_) ex_offd_ = sycl::malloc_device<int32_t>(257, q_);
+        int32_t * offs = ex_offd_;
+        const int np = n * nu;
+        // stable grouping by expert, in parallel: a work-group per expert counts its pairs, one task turns the
+        // counts into offsets and tiles, then a work-group per expert writes its pairs in pair order
+        P("b_group", q_.parallel_for(sycl::nd_range<1>((size_t) ne * 256, 256), [=](sycl::nd_item<1> it) {
+            const int e = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            int c = 0;
+            for (int i = l; i < np; i += 256) c += ids[i] == e;
+            c = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int>());
+            if (l == 0) offs[e + 1] = c;
+        }));
         P("b_group", q_.single_task([=]() {
-            int cnt[256], off[257];
-            for (int e = 0; e < ne; ++e) cnt[e] = 0;
-            for (int i = 0; i < n * nu; ++i) ++cnt[ids[i]];
-            off[0] = 0;
-            for (int e = 0; e < ne; ++e) off[e + 1] = off[e] + cnt[e];
-            for (int e = 0; e < ne; ++e) cnt[e] = 0;
-            for (int i = 0; i < n * nu; ++i) {
-                const int e = ids[i];
-                pairs[off[e] + cnt[e]++] = i;  // pair index = token * nu + k
-            }
+            offs[0] = 0;
+            for (int e = 0; e < ne; ++e) offs[e + 1] += offs[e];
             int nt = 0;  // tiles: (expert, first pair, count)
             for (int e = 0; e < ne; ++e)
-                for (int s = off[e]; s < off[e + 1]; s += tsz) {
+                for (int s = offs[e]; s < offs[e + 1]; s += tsz) {
                     tiles[1 + 3 * nt + 0] = e;
                     tiles[1 + 3 * nt + 1] = s;
-                    tiles[1 + 3 * nt + 2] = sycl::min(tsz, off[e + 1] - s);
+                    tiles[1 + 3 * nt + 2] = sycl::min(tsz, offs[e + 1] - s);
                     ++nt;
                 }
             tiles[0] = nt;
+        }));
+        P("b_group", q_.parallel_for(sycl::nd_range<1>((size_t) ne * 256, 256), [=](sycl::nd_item<1> it) {
+            const int e = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            int base = offs[e];
+            for (int i0 = 0; i0 < np; i0 += 256) {
+                const int i = i0 + l;
+                const int f = i < np && ids[i] == e;
+                const int pos = sycl::exclusive_scan_over_group(it.get_group(), f, sycl::plus<int>());
+                if (f) pairs[base + pos] = i;  // pair index = token * nu + k
+                base += sycl::reduce_over_group(it.get_group(), f, sycl::plus<int>());
+            }
         }));
     }
     const int max_tiles = n * h.n_used / (use_xmx ? GT : B) + h.n_expert;
@@ -1132,6 +1346,17 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 run(stage_range(src, e0, e1), (const int32_t *) btiles2_);
             }
         };
+#ifdef INK_MKL
+        static const bool dqe = getenv("INK_DQE") && atoi(getenv("INK_DQE")) > 0;
+        if (dqe && n >= 64 && stage_parts(L.gate_up, v.ip) <= 1 && stage_parts(L.down, v.ip) <= 1) {
+            expert_lib(stage(L.gate_up, v.ip), L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, stage(L.down, v.ip),
+                       L.down_s.ok() ? L.down_s.f32() : nullptr, n);
+            if (link_) xchg("bx_down", bo_, (size_t) n * D);
+            P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
+            bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
+            return;
+        }
+#endif
         if ((int) L.gate_up.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
         GxOut og;
         og.act = bact_;
@@ -1517,5 +1742,80 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     }
     return logits_;
 }
+
+
+#ifdef INK_MKL
+// Experts through unpack + library GEMM, one expert at a time (its unpacked weights stay in L2).
+// Pairs are taken in expert order (bpairs_); every buffer here is in that sorted order.
+void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const float * ds, int n) {
+    const Hparams & h = hp_;
+    const int D = h.n_embd, nff = h.n_ff, nu = h.n_used, ne = h.n_expert, np = n * nu;
+    auto grow = [&](void *& p, size_t & have, size_t bytes) {
+        if (bytes > have) { if (p) sycl::free(p, q_); p = sycl::malloc_device(bytes, q_); have = bytes; if (!p) throw std::runtime_error("expert scratch: out of device memory"); }
+    };
+    grow(ex_xg_, ex_xg_n_, (size_t) np * D * 2);
+    grow(ex_gu_, ex_gu_n_, (size_t) np * 2 * nff * 2);
+    grow(ex_act_, ex_act_n_, (size_t) np * nff * 2);
+    grow(ex_dg_, ex_dg_n_, (size_t) np * D * 2);
+    grow(ex_w_, ex_w_n_, (size_t) 2 * nff * D * 2);
+    grow(ex_inv_, ex_inv_n_, (size_t) np * 4);
+    if (!ex_off_) ex_off_ = sycl::malloc_host<int32_t>(257, q_);
+    sycl::half * xg = (sycl::half *) ex_xg_, * act = (sycl::half *) ex_act_, * wsl = (sycl::half *) ex_w_;
+    sycl::half * gu = (sycl::half *) ex_gu_, * dg = (sycl::half *) ex_dg_;
+    int32_t * inv = (int32_t *) ex_inv_, * off = ex_off_;
+    const int32_t * pairs = bpairs_, * ids = bids_;
+    const float * x = bf_, * wts = bwts_;
+    // fp16 scratch: the raw IQ1/Q2 products are ~1/scale (1e4-1e5) times the true values and overflow fp16, so the
+    // GEMM inputs carry the per-expert scale times K (a power of two) and the outputs are K times the true values
+    constexpr float K = 256.0f, iK = 1.0f / 256.0f;
+    // the offsets come from the grouping (ex_off_); gather the pairs' activations in that order
+    P("b_gather", q_.parallel_for(sycl::range<2>(np, D / 8), [=](sycl::id<2> id) {
+        const int s = (int) id[0], c = (int) id[1] * 8, pr = pairs[s];
+        if (c == 0) inv[pr] = s;
+        const float * xr = x + (size_t) (pr / nu) * D + c;
+        const float sc = gs ? gs[ids[pr]] * K : 1.0f;
+        sycl::vec<sycl::half, 8> v;
+        for (int k = 0; k < 8; ++k) v[k] = (sycl::half) (xr[k] * sc);
+        *(sycl::vec<sycl::half, 8> *) (xg + (size_t) s * D + c) = v;
+    }));
+    q_.memcpy(off, ex_offd_, (ne + 1) * sizeof(int32_t)).wait();
+    std::vector<int> o(off, off + ne + 1);
+    using namespace oneapi::mkl;
+    auto wsub = [](const W & w, size_t r0) { WRef r = wref(w); r.p += r0 * r.rb; r.a += r0 * r.arb; r.a2 += r0 * r.arb2; return r; };
+    for (int e = 0; e < ne; ++e) {
+        const int m = o[e + 1] - o[e];
+        if (!m) continue;
+        dispatch_type(wg.ktype, [&](auto tag) { P("b_gu_dq", k_dequant<decltype(tag)::value>(q_, wsub(wg, (size_t) e * 2 * nff), 2 * nff, D, wsl)); });
+        P("b_gate_up", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, m, 2 * nff, D, sycl::half(1.0f), xg + (size_t) o[e] * D, D,
+                                             wsl, D, sycl::half(0.0f), gu + (size_t) o[e] * 2 * nff, 2 * nff));
+    }
+    const float beta = h.situ_beta, lb = h.situ_lb;
+    P("b_situ", q_.parallel_for(sycl::range<2>(np, nff), [=](sycl::id<2> id) {
+        const int s = (int) id[0], i = (int) id[1];
+        const int ex = ids[pairs[s]];
+        const float ug = gs ? iK : 1.0f, od = ds ? ds[ex] * K : 1.0f;
+        const float gg = (float) gu[(size_t) s * 2 * nff + i] * ug, uu = (float) gu[(size_t) s * 2 * nff + nff + i] * ug;
+        const float a = beta * sycl::tanh(gg / beta) * sigmoidf(gg);
+        act[(size_t) s * nff + i] = (sycl::half) (a * (lb > 0.0f ? lb * sycl::tanh(uu / lb) : uu) * od);
+    }));
+    for (int e = 0; e < ne; ++e) {
+        const int m = o[e + 1] - o[e];
+        if (!m) continue;
+        dispatch_type(wd.ktype, [&](auto tag) { P("b_dn_dq", k_dequant<decltype(tag)::value>(q_, wsub(wd, (size_t) e * D), D, nff, wsl)); });
+        P("b_down", blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, m, D, nff, sycl::half(1.0f), act + (size_t) o[e] * nff, nff,
+                                          wsl, nff, sycl::half(0.0f), dg + (size_t) o[e] * D, D));
+    }
+    float * y = bo_;
+    P("b_down", q_.parallel_for(sycl::range<2>(n, D), [=](sycl::id<2> id) {
+        const int t = (int) id[0], c = (int) id[1];
+        float acc = 0.0f;
+        for (int k = 0; k < nu; ++k) {
+            const int pr = t * nu + k;
+            acc += (float) dg[(size_t) inv[pr] * D + c] * wts[pr];
+        }
+        y[(size_t) t * D + c] = acc * (ds ? iK : 1.0f);
+    }));
+}
+#endif
 
 }  // namespace ink

@@ -44,6 +44,7 @@ int main(int argc, char ** argv) {
         sycl::queue q = ink::make_queue(vprof);
         ink::Model model(q, f, true);
         ink::FastEngine eng(q, model, n_ctx, !vprof, 256, std::getenv("INK_KV") ? std::atoi(std::getenv("INK_KV")) : 4);
+        if (const char * e = std::getenv("INK_SWA_CHUNK")) eng.swa_chunk = std::atoi(e);  // A/B: split-K chunk of sliding-window attention
         const size_t V = eng.hp().n_vocab;
 
         // a prompt of ordinary text-like tokens, then greedy decoding to get "drafts" the model agrees with
