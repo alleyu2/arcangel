@@ -100,18 +100,16 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits);
         } else {
             // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
+            // auto: the prompt chunk whose memory plan reads prompts fastest within the free VRAM (FastEngine::plan_memory)
             const std::vector<int> cs = ink::auto_prompt_chunks(h->q.get_device());
+            const uint64_t fr = ink::describe(h->q.get_device()).free_bytes;
+            int best = cs.back();
+            double score = -1.0;
             for (int c : cs) {
-                ink::FastEngine::lib_required = c != cs.back();
-                try {
-                    h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, c, kv_bits);
-                    ink::FastEngine::lib_required = false;
-                    break;
-                } catch (const std::exception & e) {
-                    ink::FastEngine::lib_required = false;
-                    if (c == cs.back()) throw;
-                }
+                const double sc = ink::FastEngine::prompt_score(ink::FastEngine::plan_memory(*h->own_model, n_ctx, c, kv_bits, fr), c);
+                if (sc > score) score = sc, best = c;
             }
+            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, best, kv_bits);
         }
         h->model = h->own_model.get();
         h->eng = h->own_eng.get();

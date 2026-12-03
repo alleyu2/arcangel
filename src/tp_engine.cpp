@@ -32,8 +32,20 @@ TpEngine::TpEngine(const GgufFile & f, int n_ctx, int prompt_chunk, int kv_bits,
 
     // both shards must use the same prompt chunk (they exchange chunk by chunk): the largest that fits on both
     std::vector<int> chunks = prompt_chunk > 0 ? std::vector<int>{prompt_chunk} : auto_prompt_chunks(q_[0].get_device());
+    if (chunks.size() > 1) {  // the chunk whose memory plan reads prompts fastest on both cards, tried first
+        const uint64_t f0 = ::ink::describe(q_[0].get_device()).free_bytes, f1 = ::ink::describe(q_[1].get_device()).free_bytes;
+        int best = chunks.back();
+        double score = -1.0;
+        for (int c : chunks) {
+            const double sc = std::min(FastEngine::prompt_score(FastEngine::plan_memory(*model_[0], n_ctx, c, kv_bits, f0), c),
+                                       FastEngine::prompt_score(FastEngine::plan_memory(*model_[1], n_ctx, c, kv_bits, f1), c));
+            if (sc > score) score = sc, best = c;
+        }
+        chunks.erase(std::remove(chunks.begin(), chunks.end(), best), chunks.end());
+        chunks.insert(chunks.begin(), best);
+    }
     for (size_t k = 0; k < chunks.size(); ++k) {
-        FastEngine::lib_required = k + 1 < chunks.size();  // a smaller chunk with oneMKL before this one without it
+        FastEngine::lib_required = false;
         try {
             eng_[0] = std::make_unique<FastEngine>(q_[0], *model_[0], n_ctx, false, chunks[k], kv_bits);
             eng_[1] = std::make_unique<FastEngine>(q_[1], *model_[1], n_ctx, false, chunks[k], kv_bits);
