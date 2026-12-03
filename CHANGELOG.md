@@ -29,7 +29,14 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   group size follows the free VRAM. On by default when oneMKL is found at build time: the installer offers to
   install it (`intel-oneapi-mkl-sycl` on Arch, `intel-oneapi-mkl-sycl-devel` from Intel's repository on
   Debian/Ubuntu/Fedora, ~2 GB on disk); without it ArcAngel builds as before. `-DINK_MKL=OFF` builds without it;
-  `INK_DQ=0` / `INK_DQE=0` / `INK_VGROUP=1` turn its parts off at run time. Not yet in the Docker image.
+  `INK_DQ=0` / `INK_DQE=0` / `INK_VGROUP=1` turn its parts off at run time. The Docker image includes it (the
+  four libraries ArcAngel loads, 176 MB): same prompt speed as a native build (B580, 8k prompt: 2,483 tok/s).
+  Server defaults (96k context, 4-bit KV): 1,038 -> 2,048 tok/s.
+- **Prompt memory planned at start-up**: every prompt buffer (including the attention bias table and packed K/V
+  window, which were allocated on the first prompt and never counted) is sized and allocated when the engine
+  starts, so a setup that loads runs every prompt at the same speed and cannot run out of VRAM mid-request. The
+  automatic prompt chunk prefers a smaller chunk with oneMKL over a larger one without it; `INK_MEM=1` prints
+  the plan. On two cards no visit-major memory is planned (it does not run there).
 - **Decode ~20% faster** (B580, UD-Q2_K_XL: 69.7 -> 84 tok/s at short context, 78.7 at 8k) and **speculative
   checks ~30% cheaper** (8 tokens 41 -> 29 ms): int8 dot products now compile to the packed instruction (the SYCL
   helper they used unpacked every operand byte by byte), the codebook tables are staged in local memory for the

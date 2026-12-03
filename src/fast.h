@@ -90,7 +90,13 @@ public:
     int dq_min_ = 0;    // oneMKL prompt GEMMs from this many tokens (0: off; INK_DQ)
     bool dqe_ = false;  // experts through oneMKL (INK_DQE)
     int vgroup_ = 1;    // visit-major prompt: chunks a group (INK_VGROUP)
-    uint64_t mkl_reserve_ = 0;  // bytes the oneMKL prompt path allocates on the first prompt
+    // prompt scratch planned and allocated at start-up (element counts; see the constructor)
+    // set by the automatic prompt-chunk search for every chunk but its last: refuse a chunk where the oneMKL prompt
+    // path does not fit (the next, smaller chunk with it is faster) instead of falling back to the built-in kernels
+    static inline bool lib_required = false;
+    struct PromptScratch { uint64_t bt = 0, kvp = 0, bth = 0, dqw = 0, dqx = 0, rows = 0, np = 0, T = 0; int G = 1; } ps_;
+    uint64_t prompt_scratch_bytes_ = 0;
+    static constexpr int EXB_ = 4;  // expert pass batches (expert_lib)
     bool gate_up_r = true;  // multi-row codebook gate-up (A/B switch, env INK_GUR=0)
     bool down_q8 = true;  // expert down with int8 activations (DP4A) for NVFP4 / Q2_0 (A/B switch, env INK_DOWNQ8=0)  // prompt matrix multiplies on the XMX units (A/B switch)
 

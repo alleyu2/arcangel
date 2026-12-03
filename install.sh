@@ -494,8 +494,8 @@ if [ -n "$icpx_ver" ] && ! printf '%s\n%s\n' 2025.1 "$icpx_ver" | sort -V -C; th
 fi
 ok "oneAPI compiler ${icpx_ver:-?}, ocloc, Level Zero, cmake, python"
 
-# oneMKL (optional): the prompt path's matrix multiplies through its SYCL BLAS read prompts ~2.7x faster; without it
-# ArcAngel builds with its own kernels
+# oneMKL (installed by default): the prompt path's matrix multiplies through its SYCL BLAS read prompts ~2.5x faster;
+# if it cannot be installed (or with --no-deps) ArcAngel builds with its own kernels
 mkl_found() { compgen -G "$ONEAPI_ROOT/mkl/*/lib/libmkl_sycl_blas.so*" >/dev/null; }
 if ! mkl_found; then
   mkl_pkg=""
@@ -503,7 +503,8 @@ if ! mkl_found; then
     arch) mkl_pkg=intel-oneapi-mkl-sycl ;;
     debian|fedora) mkl_pkg=intel-oneapi-mkl-sycl-devel ;;  # from Intel's oneAPI repository
   esac
-  if [ -n "$mkl_pkg" ] && [ $deps = 1 ] && ask "Install oneMKL ($mkl_pkg, ~2 GB on disk) for ~2.7x faster prompt reading?" y; then
+  if [ -n "$mkl_pkg" ] && [ $deps = 1 ]; then
+    echo "  installing oneMKL ($mkl_pkg, ~2 GB on disk): ~2.5x faster prompt reading"
     case $distro in
       arch) sudo pacman -S --needed --noconfirm "$mkl_pkg" ;;
       debian) sudo apt-get install -y "$mkl_pkg" ;;
@@ -518,7 +519,7 @@ fi
 if mkl_found; then
   ok "oneMKL (fast prompt reading)"
 else
-  warn "no oneMKL: building without it (prompts read ~2.7x slower)${mkl_pkg:+; install $mkl_pkg and run install.sh again}"
+  warn "no oneMKL: building without it (prompts read ~2.5x slower)${mkl_pkg:+; install $mkl_pkg and run install.sh again}"
 fi
 
 if [ $build_only = 0 ]; then

@@ -102,10 +102,13 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
             // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
             const std::vector<int> cs = ink::auto_prompt_chunks(h->q.get_device());
             for (int c : cs) {
+                ink::FastEngine::lib_required = c != cs.back();
                 try {
                     h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, c, kv_bits);
+                    ink::FastEngine::lib_required = false;
                     break;
                 } catch (const std::exception & e) {
+                    ink::FastEngine::lib_required = false;
                     if (c == cs.back()) throw;
                 }
             }

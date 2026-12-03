@@ -1813,31 +1813,8 @@ bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
     for (int ip = 0; ip < h.n_layer; ++ip)
         if (stage_parts(m_.layers[ip].gate_up, ip) > 1 || stage_parts(m_.layers[ip].down, ip) > 1) return false;
     const size_t TD = (size_t) TB_ * D;
-    const size_t nvec = (size_t) std::max(1, m_.schedule.n_vectors);
-    const int cap = G * TB_, nu = h.n_used;
-    if (gmstate_.empty()) gmstate_.push_back({bxa_, bxb_, bprelude_, bstore_});
-    while ((int) gmstate_.size() < G) {
-        ChunkState c;
-        c.xa = sycl::malloc_device<float>(TD, q_);
-        c.xb = sycl::malloc_device<float>(TD, q_);
-        c.prelude = sycl::malloc_device<float>(TD, q_);
-        c.store = sycl::malloc_device<sycl::half>(TD * nvec, q_);
-        if (!c.xa || !c.xb || !c.prelude || !c.store) throw std::runtime_error("visit-major prompt: out of device memory");
-        gmstate_.push_back(c);
-    }
-    if (gmcap_ < cap) {
-        for (void * p : {(void *) gmf_, (void *) gmy_, (void *) gmlogits_, (void *) gmwts_, (void *) gmids_, (void *) gmpairs_, (void *) gmtiles_})
-            if (p) sycl::free(p, q_);
-        gmf_ = sycl::malloc_device<float>((size_t) cap * D, q_);
-        gmy_ = sycl::malloc_device<float>((size_t) cap * D, q_);
-        gmlogits_ = sycl::malloc_device<float>((size_t) cap * 256, q_);
-        gmwts_ = sycl::malloc_device<float>((size_t) cap * nu, q_);
-        gmids_ = sycl::malloc_device<int32_t>((size_t) cap * nu, q_);
-        gmpairs_ = sycl::malloc_device<int32_t>((size_t) cap * nu, q_);
-        gmtiles_ = sycl::malloc_device<int32_t>(1 + 3 * ((size_t) cap * nu / 8 + h.n_expert + 1), q_);
-        if (!gmf_ || !gmy_ || !gmlogits_ || !gmwts_ || !gmids_ || !gmpairs_ || !gmtiles_) throw std::runtime_error("visit-major prompt: out of device memory");
-        gmcap_ = cap;
-    }
+    const int cap = G * TB_;
+    if ((int) gmstate_.size() < G || gmcap_ < cap) return false;  // not planned at start-up
     auto use = [&](int g) {
         bxa_ = gmstate_[g].xa;
         bxb_ = gmstate_[g].xb;
@@ -1941,7 +1918,7 @@ void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const 
     // Experts in batches of about np / 8 pairs (whole experts): a batch's inputs, gate-up outputs and activations
     // live in scratch sized for one batch, only the down outputs (fp16, read by the per-token sum) for every pair.
     // (Was every pair's input, gate-up and activation at once: 765 MB at 4096-token chunks.)
-    static const int nbatch = getenv("INK_EXB") ? std::max(1, atoi(getenv("INK_EXB"))) : 4;
+    const int nbatch = EXB_;  // the scratch was planned for this many batches
     int max_m = 0;
     for (int e = 0; e < ne; ++e) max_m = std::max(max_m, o[e + 1] - o[e]);
     const int cap = std::max(max_m, (np + nbatch - 1) / nbatch);

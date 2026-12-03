@@ -1146,48 +1146,80 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         std::fprintf(stderr, "memory: KV %.0f MiB (%d slots), prompt buffers %.0f MiB (%zu floats/token, n_vectors %zu), total %.0f MiB\n",
                      kv / 1048576.0, h.n_slot(), bfloats * 4 / 1048576.0, bfloats / TB_, nvec, need / 1048576.0);
     }
-#ifdef INK_MKL
-    // the library (oneMKL) prompt path, on by default when built in: dense GEMMs from INK_DQ tokens (0: off), the experts
-    // through it (INK_DQE=0: off), and visit-major groups of chunks (INK_VGROUP; auto: up to 8k tokens a group, as many
-    // chunks as the free VRAM holds). Its scratch counts toward the check below, so the automatic chunk size fits.
-    dq_min_ = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : (TB_ >= 64 ? 64 : 0);
-    dqe_ = getenv("INK_DQE") ? atoi(getenv("INK_DQE")) != 0 : TB_ >= 64;
-    if (dq_min_ > 0 || dqe_) {
-        int extent = 0, maxw = 0;
+    // Prompt scratch, planned and allocated here (not grown on the first prompt), so what fits at start-up always runs
+    // at the same speed and nothing mid-request runs out of VRAM: the attention bias table and packed K/V window, and
+    // with oneMKL its unpacked weights / activations, the expert pass and the visit-major groups. Fastest setting
+    // that fits: the largest group, then smaller ones, then (oneMKL) the library path off.
+    {
+        int extent = 0;
+        uint64_t maxw = 0, maxc = 0;
+        auto dense = [&](const W & w) {
+            if (!w.ok() || w.ne[2] > 1) return;
+            maxw = std::max<uint64_t>(maxw, (uint64_t) w.ne[0] * w.ne[1]);
+            maxc = std::max<uint64_t>(maxc, (uint64_t) w.ne[0]);
+        };
         for (const LayerW & L : m.layers) {
             if (L.rel_bias.ok()) extent = std::max(extent, (int) L.rel_bias.ne[1]);
-            for (const W * w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate}) if (w->ok()) maxw = std::max<int>(maxw, (int) (w->ne[0] * w->ne[1]));
+            for (const W * w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.rel, &L.sink_proj, &L.gate_inp, &L.k_conv_proj, &L.v_conv_proj}) dense(*w);
         }
-        const uint64_t nu = h.n_used, nff = h.n_ff, nvec2 = nvec;
-        auto mkl_bytes = [&](int G) {  // scratch of the library path with groups of G chunks
-            const uint64_t T = (uint64_t) G * TB_, np = T * nu;
-            uint64_t b = 0;
-            if (dqe_) {
-                const uint64_t rows = np * 3 / 8;  // one batch of ~np / 4 pairs, with room for uneven experts
-                b += rows * (D + 3 * nff) * 2 + np * D * 2 + np * 4 + T * D * 2 + 2 * nff * D * 2;
+        for (const LoopW & lw : m.loops)
+            for (int c = 0; c < 4; ++c) {
+                dense(lw.down[c]);
+                dense(lw.gain[c]);
+                dense(lw.forget[c]);
             }
-            b += (uint64_t) TB_ * h.n_head * extent * 2 + ((uint64_t) TB_ * h.n_head * 16 + (uint64_t) extent * 16) * 2;  // bias table
-            b += 2ull * h.n_head_kv * HD * std::min<uint64_t>(n_ctx, 16384 + 64) * 2;                                    // packed K / V
-            b += (uint64_t) maxw * 2 + (uint64_t) TB_ * 4608 * 2;                                                         // dense unpack
-            if (G > 1) b += (uint64_t) (G - 1) * (3 * TD * 4 + nvec2 * TD * 2) + 2 * T * D * 4 + T * (256 + 3 * nu) * 4;
+        const uint64_t nu = h.n_used, nff = h.n_ff;
+        const uint64_t kvmax = std::min<uint64_t>(16384 + 64, ((uint64_t) n_ctx + 31) / 32 * 32);
+        ps_.bt = (uint64_t) TB_ * h.n_head * extent;                       // halves
+        ps_.kvp = 2ull * h.n_head_kv * HD * kvmax;                          // halves
+#ifdef INK_MKL
+        dq_min_ = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : (TB_ >= 64 ? 64 : 0);
+        dqe_ = getenv("INK_DQE") ? atoi(getenv("INK_DQE")) != 0 : TB_ >= 64;
+#endif
+        const bool lib = dq_min_ > 0 || dqe_;
+        auto plan = [&](int G) {  // fills ps_ for groups of G chunks, returns its bytes
+            const uint64_t T = (uint64_t) G * TB_, np = T * nu;
+            ps_.G = G;
+            ps_.bth = lib ? (uint64_t) TB_ * h.n_head * 16 + (uint64_t) extent * 16 : 0;
+            ps_.dqw = lib ? maxw : 0;
+            ps_.dqx = lib ? std::max<uint64_t>((uint64_t) TB_ * maxc, T * D) : 0;  // the router's input runs over a whole group
+            // expert pass: a batch is whole experts, at most max(tokens, pairs / EXB) pairs (an expert has at most one
+            // pair a token), so this many rows always hold it
+            ps_.rows = dqe_ ? std::max<uint64_t>(T, (np + EXB_ - 1) / EXB_) : 0;
+            ps_.np = dqe_ ? np : 0;
+            ps_.T = dqe_ ? T : 0;
+            uint64_t b = (ps_.bt + ps_.kvp + ps_.bth + ps_.dqw + ps_.dqx) * 2;
+            if (dqe_) b += ps_.rows * (D + 3 * nff) * 2 + np * D * 2 + np * 4 + T * D * 2 + 2 * nff * D * 2 + 257 * 4;
+            if (G > 1) b += (uint64_t) (G - 1) * (3 * TD * 4 + nvec * TD * 2) + 2 * T * D * 4 + T * (256 + 3 * nu) * 4 + (1 + 3 * (np / 8 + h.n_expert + 1)) * 4;
             return b;
         };
+        // visit-major groups need the library expert path and one card (tensor parallel exchanges inside a visit)
         const char * vg = getenv("INK_VGROUP") && *getenv("INK_VGROUP") ? getenv("INK_VGROUP") : nullptr;
-        int G = vg ? std::max(1, atoi(vg)) : (dqe_ ? std::max(1, std::min(8, 8192 / TB_)) : 1);
-        if (!vg) {  // as many chunks as fit (the check below then holds for G = 1 at least)
-            const DeviceInfo d = describe(q_.get_device());
-            const char * rv = getenv("INK_RESERVE_MB");
-            const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
-            while (G > 1 && d.free_bytes && need + mkl_bytes(G) + margin > d.free_bytes) --G;
+        int G = (!dqe_ || m.shard.on()) ? 1 : vg ? std::max(1, atoi(vg)) : std::max(1, std::min(8, 8192 / TB_));
+        const DeviceInfo d = describe(q_.get_device());
+        const char * rv = getenv("INK_RESERVE_MB");
+        const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
+        auto fits = [&](uint64_t b) { return !d.free_bytes || need + b + margin <= d.free_bytes; };
+        if (!vg)
+            while (G > 1 && !fits(plan(G))) --G;
+        uint64_t pb = plan(G);
+#ifdef INK_MKL
+        if (lib && !fits(pb) && !getenv("INK_DQ") && !getenv("INK_DQE")) {
+            // the automatic chunk search: a smaller chunk with oneMKL reads prompts faster than this one without it
+            if (lib_required)
+                throw std::runtime_error("the oneMKL prompt path does not fit at prompt chunk " + std::to_string(TB_));
+            dq_min_ = 0;  // last resort: the built-in kernels
+            dqe_ = false;
+            pb = plan(1);
         }
-        vgroup_ = G;
-        mkl_reserve_ = mkl_bytes(G);  // allocated on the first prompt: the hot-expert cache leaves it free
-        need += mkl_reserve_;
-        if (getenv("INK_MEM"))
-            std::fprintf(stderr, "memory: oneMKL prompt path %.0f MiB (visit-major groups of %d chunks), total %.0f MiB, free %.0f MiB\n",
-                         mkl_bytes(G) / 1048576.0, G, need / 1048576.0, describe(q_.get_device()).free_bytes / 1048576.0);
-    }
 #endif
+        vgroup_ = ps_.G;
+        need += pb;
+        prompt_scratch_bytes_ = pb;
+        if (getenv("INK_MEM"))
+            std::fprintf(stderr, "memory: prompt scratch %.0f MiB (oneMKL %s, visit-major groups of %d chunks), total %.0f MiB, free %.0f MiB\n",
+                         pb / 1048576.0, lib && (dq_min_ > 0 || dqe_) ? "on" : "off", vgroup_, need / 1048576.0, d.free_bytes / 1048576.0);
+    }
     Model::check_fits(q_, need, "the fast engine's caches and prompt buffers");
 
     for (int s = 0; s < h.n_slot(); ++s) {
@@ -1270,6 +1302,49 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bact_ = reinterpret_cast<sycl::half *>(pool + 3 * TD);
     if ((size_t) TB_ * h.n_used * h.n_ff > 2 * 2 * TD) throw std::runtime_error("fast engine: prompt pool layout (experts)");
     bo_ = pool + 21 * TD;
+    // the planned prompt scratch, now (see the plan above): the prompt path only ever uses these
+    {
+        auto halves = [&](sycl::half *& p, size_t & n, uint64_t count) {
+            if (!count) return;
+            p = dev<sycl::half>(count);
+            n = count;
+        };
+        halves(bt_, bt_n_, ps_.bt);
+        halves(kvp_, kvp_n_, ps_.kvp);
+        halves(bth_, bth_n_, ps_.bth);
+        halves(dq_w_, dq_wn_, ps_.dqw);
+        halves(dq_x_, dq_xn_, ps_.dqx);
+        if (ps_.np) {
+            const uint64_t nff = h.n_ff;
+            auto bytes = [&](void *& p, size_t & n, uint64_t b) {
+                p = dev<uint8_t>(b);
+                n = b;
+            };
+            bytes(ex_xh_, ex_xh_n_, ps_.T * D * 2);
+            bytes(ex_xg_, ex_xg_n_, ps_.rows * D * 2);
+            bytes(ex_gu_, ex_gu_n_, ps_.rows * 2 * nff * 2);
+            bytes(ex_act_, ex_act_n_, ps_.rows * nff * 2);
+            bytes(ex_dg_, ex_dg_n_, ps_.np * D * 2);
+            bytes(ex_w_, ex_w_n_, 2 * nff * D * 2);
+            bytes(ex_inv_, ex_inv_n_, ps_.np * 4);
+            ex_offd_ = dev<int32_t>(257);
+        }
+        if (ps_.G > 1) {
+            const size_t nvec2 = (size_t) std::max(1, m.schedule.n_vectors);
+            const size_t T = (size_t) ps_.G * TB_, np = T * h.n_used;
+            gmstate_.push_back({bxa_, bxb_, bprelude_, bstore_});
+            for (int g = 1; g < ps_.G; ++g) gmstate_.push_back({dev<float>(TD), dev<float>(TD), dev<float>(TD), dev<sycl::half>(TD * nvec2)});
+            gmf_ = dev<float>(T * D);
+            gmy_ = dev<float>(T * D);
+            gmlogits_ = dev<float>(T * 256);
+            gmwts_ = dev<float>(np);
+            gmids_ = dev<int32_t>(np);
+            gmpairs_ = dev<int32_t>(np);
+            gmtiles_ = dev<int32_t>(1 + 3 * (np / 8 + h.n_expert + 1));
+            gmcap_ = (int) T;
+        }
+        q_.wait();
+    }
     blogits_ = dev<float>((size_t) TB_ * 256);
     bwts_ = dev<float>((size_t) TB_ * h.n_used);
     logits_dev_ = dev<float>((size_t) m.output.ne[1]);
@@ -1333,7 +1408,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             const char * rv = getenv("INK_RESERVE_MB");
             const uint64_t reserve = (768ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
             const DeviceInfo di = describe(q_.get_device());
-            budget = di.free_bytes > reserve + mkl_reserve_ ? di.free_bytes - reserve - mkl_reserve_ : 0;
+            budget = di.free_bytes > reserve ? di.free_bytes - reserve : 0;
         }
         cache_slots_ = per_slot ? (int) std::min<size_t>(h.n_expert, budget / per_slot) : 0;
         ecache_.resize(h.n_layer);

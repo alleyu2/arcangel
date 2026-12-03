@@ -78,6 +78,8 @@ if(INK_MKL)
     message(FATAL_ERROR "INK_MKL=ON but oneMKL's SYCL BLAS (libmkl_sycl_blas) was not found: install oneMKL or set MKLROOT")
   endif()
   get_filename_component(_ink_mkl_dir "${INK_MKL_SYCL_BLAS}" DIRECTORY)
+  get_filename_component(_ink_mkl_root "${_ink_mkl_dir}" DIRECTORY)
+  target_include_directories(inkcore PUBLIC "${_ink_mkl_root}/include")  # without setvars.sh there is no CPATH
   target_compile_definitions(inkcore PUBLIC INK_MKL)
   target_link_directories(inkcore PUBLIC "${_ink_mkl_dir}")
   target_link_libraries(inkcore PUBLIC mkl_sycl_blas mkl_intel_ilp64 mkl_sequential mkl_core)

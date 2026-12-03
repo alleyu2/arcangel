@@ -4,6 +4,8 @@ FROM ubuntu:24.04 AS runtime-base
 ARG TARGETARCH
 # The 2026.2.0-863 compiler runtime package omits the Level Zero adapters.
 ARG ONEAPI_VERSION=2026.1.1-325
+# oneMKL's SYCL BLAS: the prompt path's matrix multiplies (~2.5x faster prompt reading)
+ARG ONEMKL_VERSION=2026.1.0-236
 
 RUN test "$TARGETARCH" = amd64 || { echo 'ArcAngel requires linux/amd64' >&2; exit 1; }
 # Keep downloaded .debs in BuildKit's cache instead of letting the base image purge them.
@@ -34,7 +36,8 @@ RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing
     --mount=type=cache,id=arcangel-noble-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential cmake "intel-oneapi-compiler-dpcpp-cpp-2026.1=$ONEAPI_VERSION" intel-ocloc ninja-build python3-venv
+        build-essential cmake "intel-oneapi-compiler-dpcpp-cpp-2026.1=$ONEAPI_VERSION" intel-ocloc ninja-build python3-venv \
+        "intel-oneapi-mkl-sycl-devel-2026.1=$ONEMKL_VERSION"
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=server/requirements.txt,target=/tmp/requirements.txt \
@@ -59,8 +62,11 @@ RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
     --mount=type=bind,source=tests,target=/src/tests \
     cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.1/bin/icpx \
-        -DINK_AOT_TARGETS="$INK_AOT_TARGETS" \
-    && cmake --build /build --target inkling
+        -DINK_AOT_TARGETS="$INK_AOT_TARGETS" -DINK_MKL=ON \
+    && cmake --build /build --target inkling \
+    && mkdir -p /onemkl \
+    && cp -L /opt/intel/oneapi/mkl/2026.1/lib/libmkl_sycl_blas.so.6 /opt/intel/oneapi/mkl/2026.1/lib/libmkl_core.so.3 \
+        /opt/intel/oneapi/mkl/2026.1/lib/libmkl_intel_ilp64.so.3 /opt/intel/oneapi/mkl/2026.1/lib/libmkl_sequential.so.3 /onemkl/
 
 FROM build AS diagnostics-build
 
@@ -75,6 +81,12 @@ FROM runtime-base AS serving
 WORKDIR /opt/arcangel
 COPY --link --from=build /opt/venv /opt/venv
 COPY --link --from=build /build/libinkling.so build/libinkling.so
+# the four oneMKL libraries libinkling.so loads (176 MB; the runtime packages would add ~750 MB)
+COPY --link --from=build /onemkl/ /opt/intel/oneapi/mkl/2026.1/lib/
+COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
+/opt/intel/oneapi/mkl/2026.1/lib
+EOF
+RUN ldconfig
 COPY --link --from=build /assets/tokenizer.json /assets/chat_template.jinja /assets/chat_template.sha256 server/
 COPY server/inkling_server.py server/
 
