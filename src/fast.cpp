@@ -1138,7 +1138,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     need += 64ull << 20;  // decode activations
     const size_t TD = (size_t) TB_ * D;
     const size_t nvec = (size_t) std::max(1, m.schedule.n_vectors);
-    const size_t bfloats = TD * (3 + nvec / 2 + 23) + (size_t) TB_ * (4 * 64 + 256) + (size_t) TB_ * h.n_used;  // see the pool
+    const size_t bfloats = TD * (3 + nvec / 2 + 10) + (size_t) TB_ * (4 * 64 + 256) + (size_t) TB_ * h.n_used;  // see the pool
     need += bfloats * sizeof(float) + (size_t) TB_ * (2 + 2 * h.n_used) * sizeof(int32_t) + 64 * 1024;
     if (getenv("INK_MEM")) {
         uint64_t kv = 0;
@@ -1279,34 +1279,38 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bprelude_ = dev<float>(TD);
     bstore_ = dev<sycl::half>(TD * nvec);  // f16: RMS-normalised states
     bg_ = dev<float>((size_t) 4 * TB_ * 64);
-    // One pool for buffers whose lifetimes within a layer visit do not overlap (prefill.cpp order):
-    //   [0, 23 TD): the loop controllers' temporaries, live from the attention-input mix to the projection input
-    //     (bnin_), except msg / msgn slot 3 ([9, 10) and [13, 14) TD), written then and read by the FFN controller
-    //   attention phase (projections .. wo): bproj_, bq_, br_, batt_ from 0 (< 6.7 TD, clear of slot 3)
-    //   FFN phase (after wo): bfraw_, bfn_, bf_ at 0-3 TD, the experts' f16 activations at 3-5 TD
-    //   bo_ at 21 TD (controller slot ctl 1, free from wo to the end of the visit)
-    //   bnin_ at 14 TD (gain / forget are dead between the controller step and the next FFN controller)
+    // One pool of 10 [TB][D] arrays for buffers whose lifetimes within a layer visit do not overlap (prefill.cpp order):
+    //   attention inputs (loop visits: one controller at a time): mix out / normed [0, 2), message out / normed
+    //     [2, 4), gain / forget [4, 6), controller out [6, 7); the three projection inputs (bnin_) [7, 10)
+    //   attention phase (projections .. wo): bproj_, bq_, br_, batt_ from 0 (< 6.7, clear of bnin_), bo_ [7, 8)
+    //   FFN phase (after wo): bfraw_, bfn_, bf_ [0, 3), the experts' f16 activations [3, 5), the FFN controller's
+    //     message out / normed [5, 7), gain / forget / out [7, 10); bo_ [7, 8) (the experts' output, after them)
     if (TB_ % 16) throw std::runtime_error("fast engine: the prompt chunk must be a multiple of 16");
-    float * pool = dev<float>(23 * TD);
+    float * pool = dev<float>(10 * TD);
     bin_ = pool;
-    binn_ = pool + 3 * TD;
-    bmsg_ = pool + 6 * TD;
-    bmsgn_ = pool + 10 * TD;
-    bgain_ = pool + 14 * TD;
-    bforget_ = pool + 17 * TD;
-    bctl_ = pool + 20 * TD;
-    bnin_ = pool + 14 * TD;  // over gain / forget: written by the norm after the controllers, read by the projections
+    binn_ = pool + TD;
+    bmsg_ = pool + 2 * TD;
+    bmsgn_ = pool + 3 * TD;
+    bgain_ = pool + 4 * TD;
+    bforget_ = pool + 5 * TD;
+    bctl_ = pool + 6 * TD;
+    bnin_ = pool + 7 * TD;
     bproj_ = pool;
     bq_ = bproj_ + (size_t) TB_ * 8704;
     br_ = bq_ + (size_t) TB_ * h.n_head * HD;
     batt_ = br_ + (size_t) TB_ * h.n_head * h.n_rel;  // whole 16-token blocks (the XMX attention stores them)
-    if (batt_ + (size_t) TB_ * h.n_head * HD > bmsg_ + 3 * TD) throw std::runtime_error("fast engine: prompt pool layout");
+    if (batt_ + (size_t) TB_ * h.n_head * HD > bnin_) throw std::runtime_error("fast engine: prompt pool layout");
     bfraw_ = pool;
     bfn_ = pool + TD;
     bf_ = pool + 2 * TD;
     bact_ = reinterpret_cast<sycl::half *>(pool + 3 * TD);
     if ((size_t) TB_ * h.n_used * h.n_ff > 2 * 2 * TD) throw std::runtime_error("fast engine: prompt pool layout (experts)");
-    bo_ = pool + 21 * TD;
+    bfmsg_ = pool + 5 * TD;
+    bfmsgn_ = pool + 6 * TD;
+    bfgain_ = pool + 7 * TD;
+    bfforget_ = pool + 8 * TD;
+    bfctl_ = pool + 9 * TD;
+    bo_ = pool + 7 * TD;
     // the planned prompt scratch, now (see the plan above): the prompt path only ever uses these
     {
         auto halves = [&](sycl::half *& p, size_t & n, uint64_t count) {

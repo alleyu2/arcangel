@@ -1857,7 +1857,7 @@ void FastEngine::init_verify() {
     vtiles_ = dev<int32_t>(1 + 3 * (size_t) VFAST * h.n_used);
 
     const size_t need_vpart = (size_t) VFAST * h.n_head * max_vchunks_ * (HD + 2);
-    const size_t pool_floats = (size_t) 23 * TB_ * D;
+    const size_t pool_floats = (size_t) 10 * TB_ * D;  // the prompt pool (fast.cpp)
     vpart_ = (bin_ && need_vpart <= pool_floats) ? bin_ : dev<float>(need_vpart);
 
     vargmax_val_ = dev<float>((size_t) VFAST * WG);

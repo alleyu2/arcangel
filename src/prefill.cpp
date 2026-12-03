@@ -642,75 +642,66 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         P("b_restart", q_.memcpy(bxa_, bprelude_, (size_t) n * D * sizeof(float)));
     }
 
-    // attention inputs
-    {
+    // attention inputs. Loop visits run the three controllers (Q, K, V) one after the other, each from its own mix
+    // query to its normed projection input, so the pool holds one controller's temporaries, not three (pool
+    // 23 -> 10 [TB][D] arrays: a larger prompt chunk fits the same VRAM). The mix kernel reads the states per query
+    // either way.
+    const float * qw0 = L.attn_res_query.ok() ? L.attn_res_query.f32() : nullptr;
+    const int nq = qw0 ? (int) L.attn_res_query.ne[1] : 1;
+    auto attn_mix = [&](int j0, int nqs, bool first, float * out, float * outn, bool normed) {
         BMix a;
-        a.qw = L.attn_res_query.ok() ? L.attn_res_query.f32() : nullptr;
+        a.qw = qw0 ? qw0 + (size_t) j0 * D : nullptr;
         if (a.qw) {
             for (size_t s = 0; s < v.blocks.size(); ++s) a.st[s] = store(v.blocks[s]);
             a.ns = (int) v.blocks.size();
         }
-        a.nq = a.qw ? (int) L.attn_res_query.ne[1] : 1;
+        a.nq = nqs;
         a.cur = bxa_;
         a.eps = h.eps;
-        if (v.push >= 0) a.push = store(v.push);
-        for (int j = 0; j < a.nq; ++j) {
-            if (loop) {
-                a.out[j] = bin_ + j * TD;
-                a.outn[j] = binn_ + j * TD;
-            } else {
-                a.out[j] = bnin_ + j * TD;
-                a.normw[j] = norms[j]->f32();
-            }
+        if (first && v.push >= 0) a.push = store(v.push);
+        for (int j = 0; j < nqs; ++j) {
+            a.out[j] = out + j * TD;
+            if (normed) a.normw[j] = norms[j0 + j]->f32();
+            else a.outn[j] = outn + j * TD;
         }
         P("b_mix", k_bmix(q_, a, n));
-    }
+    };
     const float * nin[3];
     for (int j = 0; j < 3; ++j) nin[j] = bnin_ + (swa && !loop ? 0 : j) * TD;
-    if (loop) {
-        const float * inr[3], * inz[3];
-        for (int j = 0; j < 3; ++j) {
-            inr[j] = bin_ + (swa ? 0 : j) * TD;
-            inz[j] = binn_ + (swa ? 0 : j) * TD;
-        }
-        BMix b;
-        for (size_t s = 0; s < v.bank.size(); ++s) b.st[s] = store(v.bank[s]);
-        b.ns = (int) v.bank.size();
-        b.qw = lw->msg_query.f32();
-        b.nq = 4;
-        for (int j = 0; j < 4; ++j) {
-            b.out[j] = bmsg_ + j * TD;
-            b.outn[j] = bmsgn_ + j * TD;
-        }
-        P("b_mix", k_bmix(q_, b, n));
-        std::vector<BJob> js;
-        for (int c = 0; c < 3; ++c) js.push_back(bjob(lw->down[c], inz[c], D, bg_ + (size_t) c * TB_ * 64, 64, bmsgn_ + c * TD, D));
-        run_bmm("b_ctl", js, n);
-        js.clear();
+    if (!loop) {
+        attn_mix(0, nq, true, bnin_, nullptr, true);
+    } else {
         for (int c = 0; c < 3; ++c) {
-            js.push_back(bjob(lw->gain[c], bg_ + (size_t) c * TB_ * 64, 64, bgain_ + c * TD, D));
-            js.push_back(bjob(lw->forget[c], bg_ + (size_t) c * TB_ * 64, 64, bforget_ + c * TD, D));
+            // a sliding-window visit has one attention input for Q, K and V: mixed once
+            const bool per_c = !swa && nq > 1;  // (the old code mixed every query but read output 0 in these visits)
+            if (c == 0 || per_c) attn_mix(per_c ? c : 0, 1, c == 0, bin_, binn_, false);
+            BMix b;
+            for (size_t s = 0; s < v.bank.size(); ++s) b.st[s] = store(v.bank[s]);
+            b.ns = (int) v.bank.size();
+            b.qw = lw->msg_query.f32() + (size_t) c * D;
+            b.nq = 1;
+            b.out[0] = bmsg_;
+            b.outn[0] = bmsgn_;
+            P("b_mix", k_bmix(q_, b, n));
+            run_bmm("b_ctl", {bjob(lw->down[c], binn_, D, bg_ + (size_t) c * TB_ * 64, 64, bmsgn_, D)}, n);
+            run_bmm("b_ctl", {bjob(lw->gain[c], bg_ + (size_t) c * TB_ * 64, 64, bgain_, D),
+                              bjob(lw->forget[c], bg_ + (size_t) c * TB_ * 64, 64, bforget_, D)}, n);
+            BCtl k;
+            k.n = 1;
+            k.cur[0] = bin_;
+            k.msg[0] = bmsg_;
+            k.gain[0] = bgain_;
+            k.forget[0] = bforget_;
+            k.out[0] = bctl_;
+            P("b_ctlk", k_bctl(q_, k, n));
+            BNorm nm;
+            nm.n = 1;
+            nm.eps = h.eps;
+            nm.x[0] = bctl_;
+            nm.w[0] = norms[c]->f32();
+            nm.y[0] = bnin_ + c * TD;
+            P("b_norm", k_bnorm(q_, nm, n));
         }
-        run_bmm("b_ctl", js, n);
-        BCtl c;
-        c.n = 3;
-        for (int k = 0; k < 3; ++k) {
-            c.cur[k] = inr[k];
-            c.msg[k] = bmsg_ + k * TD;
-            c.gain[k] = bgain_ + k * TD;
-            c.forget[k] = bforget_ + k * TD;
-            c.out[k] = bctl_ + k * TD;
-        }
-        P("b_ctlk", k_bctl(q_, c, n));
-        BNorm nm;
-        nm.n = 3;
-        nm.eps = h.eps;
-        for (int k = 0; k < 3; ++k) {
-            nm.x[k] = bctl_ + k * TD;
-            nm.w[k] = norms[k]->f32();
-            nm.y[k] = bnin_ + k * TD;
-        }
-        P("b_norm", k_bnorm(q_, nm, n));
         for (int j = 0; j < 3; ++j) nin[j] = bnin_ + j * TD;
     }
 
@@ -1269,21 +1260,30 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         }
         P("b_mix", k_bmix(q_, a, n));
         if (loop) {
-            run_bmm("b_ctl", {bjob(lw->down[3], bfn_, D, bg_ + (size_t) 3 * TB_ * 64, 64, bmsgn_ + 3 * TD, D)}, n);
-            run_bmm("b_ctl", {bjob(lw->gain[3], bg_ + (size_t) 3 * TB_ * 64, 64, bgain_, D),
-                              bjob(lw->forget[3], bg_ + (size_t) 3 * TB_ * 64, 64, bforget_, D)}, n);
+            // the FFN controller's message (query 3), mixed now (the pool's FFN phase, see the constructor)
+            BMix b;
+            for (size_t s = 0; s < v.bank.size(); ++s) b.st[s] = store(v.bank[s]);
+            b.ns = (int) v.bank.size();
+            b.qw = lw->msg_query.f32() + (size_t) 3 * D;
+            b.nq = 1;
+            b.out[0] = bfmsg_;
+            b.outn[0] = bfmsgn_;
+            P("b_mix", k_bmix(q_, b, n));
+            run_bmm("b_ctl", {bjob(lw->down[3], bfn_, D, bg_ + (size_t) 3 * TB_ * 64, 64, bfmsgn_, D)}, n);
+            run_bmm("b_ctl", {bjob(lw->gain[3], bg_ + (size_t) 3 * TB_ * 64, 64, bfgain_, D),
+                              bjob(lw->forget[3], bg_ + (size_t) 3 * TB_ * 64, 64, bfforget_, D)}, n);
             BCtl c;
             c.n = 1;
             c.cur[0] = bfraw_;
-            c.msg[0] = bmsg_ + 3 * TD;
-            c.gain[0] = bgain_;
-            c.forget[0] = bforget_;
-            c.out[0] = bctl_;
+            c.msg[0] = bfmsg_;
+            c.gain[0] = bfgain_;
+            c.forget[0] = bfforget_;
+            c.out[0] = bfctl_;
             P("b_ctlk", k_bctl(q_, c, n));
             BNorm nm;
             nm.n = 1;
             nm.eps = h.eps;
-            nm.x[0] = bctl_;
+            nm.x[0] = bfctl_;
             nm.w[0] = L.ffn_norm.f32();
             nm.y[0] = bf_;
             P("b_norm", k_bnorm(q_, nm, n));

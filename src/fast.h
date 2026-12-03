@@ -319,6 +319,7 @@ private:
     float * bin_ = nullptr, * binn_ = nullptr, * bnin_ = nullptr, * bctl_ = nullptr, * bmsg_ = nullptr, * bmsgn_ = nullptr;
     float * bgain_ = nullptr, * bforget_ = nullptr, * bg_ = nullptr, * bproj_ = nullptr, * bq_ = nullptr, * br_ = nullptr;
     float * batt_ = nullptr, * bo_ = nullptr, * bf_ = nullptr, * bfraw_ = nullptr, * bfn_ = nullptr;
+    float * bfmsg_ = nullptr, * bfmsgn_ = nullptr, * bfgain_ = nullptr, * bfforget_ = nullptr, * bfctl_ = nullptr;  // FFN controller
     float * blogits_ = nullptr, * bwts_ = nullptr;
     sycl::half * bact_ = nullptr;  // expert activations [pair][n_ff], f16 (the down GEMM reads f16 anyway)
     void P(const char * label, sycl::event e);
