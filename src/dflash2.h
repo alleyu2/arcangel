@@ -79,6 +79,7 @@ public:
     // backing off after drafts that were not worth checking. Returns the tokens available (0..7) in out_toks / last_conf().
     int next_draft(int last_tok, int pos, const int32_t * recent, int n_recent, int32_t * out_toks);
     void note_pick(int k);  // what pick() chose for the draft next_draft returned
+    void note_kept(int a);  // how many of the checked draft's tokens were accepted (after note_pick(k > 0))
     void forget() { pend_pos_ = -1; }  // a new sequence (restore)
     long n_reused = 0, n_drafted = 0, n_skipped = 0;
 
@@ -99,7 +100,7 @@ public:
     int pick(int max_k, int pos) const;
     enum Cost { STEP = 0, CHECK2 = 1, CHECK4 = 2, CHECK8 = 3, DRAFT = 4 };
     void note_cost(Cost c, float ms, int pos);
-    float cost(Cost c, int pos) const { return cost_[depth_bin(pos)][c]; }
+    float cost(Cost c, int pos) const { return eff_cost(c, depth_bin(pos)); }
     static int depth_bin(int pos) { return pos < 8192 ? 0 : pos < 32768 ? 1 : pos < 65536 ? 2 : 3; }
     const float * last_conf() const { return conf_; }  // the selector's probability of each drafted token
 
@@ -126,6 +127,15 @@ private:
     float * d_conf_ = nullptr;
     float conf_[7] = {};
     float cost_[4][5] = {};  // per depth_bin: step, check of 2 / 4 / 8, draft (ms)
+    float cost0_[4][5] = {};  // the defaults
+    int n_cost_[4][5] = {};   // samples measured
+    float eff_cost(Cost c, int db) const;
+    // acceptance learned while serving, per confidence bin: drafted tokens checked after an accepted one, and accepted
+    // (pick blends them with the fitted table, which is the prior: temperature and content move the real rates)
+    float seen_[10] = {}, kept_[10] = {};
+    int chk_k_ = 0;          // tokens pick() chose to check of the last draft (0: none pending)
+    float chk_conf_[7] = {};
+    float acc_rate(float conf) const;
     int pend_pos_ = -1;  // anchor position of the last GPU draft, its tokens and confidences
     int32_t pend_tok_[7] = {};
     float pend_conf_[7] = {};

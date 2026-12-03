@@ -1200,6 +1200,19 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
     const size_t nvec = (size_t) std::max(1, m.schedule.n_vectors);
     const size_t bfloats = TD * (3 + nvec / 2 + 10) + (size_t) TB * (4 * 64 + 256) + (size_t) TB * h.n_used;  // see the pool
     mp.buffer_bytes = bfloats * sizeof(float) + (size_t) TB * (2 + 2 * h.n_used) * sizeof(int32_t) + 64 * 1024;
+    // the checks' buffers (init_verify, allocated at the first check): counted here so the plan holds for the whole
+    // run. Their attention partials share the prompt pool when they fit in it.
+    {
+        const uint64_t VD = (uint64_t) VFAST * D;
+        uint64_t cb = (uint64_t) h.n_slot() * VMAX * h.conv_channels() * 4 + (uint64_t) VMAX * h.n_vocab * 4;
+        cb += (uint64_t) (40 + std::max(1, m.schedule.n_vectors)) * VD * 4 + (uint64_t) VFAST * h.n_used * h.n_ff * 6;
+        cb += (uint64_t) VFAST * (8704 + 3 * h.n_head * HD + 256 + 4 * 3072) * 4 + 1024 * 1024;
+        const uint64_t chunks = std::max<uint64_t>((n_ctx + 255) / 256, (std::min(h.n_swa + VFAST - 1, n_ctx) + 63) / 64);
+        const uint64_t vpart = std::max<uint64_t>(8 * chunks, (uint64_t) VFAST * ((chunks + 3) / 4 + 5)) * h.n_head * (HD + 2);
+        if (vpart > (uint64_t) 10 * TB * D) cb += vpart * 4;
+        mp.check_bytes = cb;
+        mp.buffer_bytes += cb;
+    }
     need += mp.buffer_bytes;
     int extent = 0;
     uint64_t maxw = 0, maxc = 0;
@@ -1432,6 +1445,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     if (const char * e = getenv("INK_DOWNQ8")) down_q8 = std::string(e) != "0";
     if (const char * e = getenv("INK_GUR")) gate_up_r = std::string(e) != "0";
     if (const char * e = getenv("INK_STAGE_GU")) stage_gu = std::string(e) != "0";
+    if (const char * e = getenv("INK_VATTN_X")) vattn_x_ = std::string(e) != "0";
     if (const char * e = getenv("INK_FUSE")) fuse_ = std::string(e) != "0";
     // expert offloading: offloaded layers in a format the CPU kernels read get their experts computed on the CPU
     // during decode (ARCANGEL_CPU_EXPERTS=0: the GPU reads them over PCIe instead, as the prompt path does)
@@ -1942,7 +1956,7 @@ void FastEngine::visit(const Visit & v) {
         static const int att_dbg_env = getenv("INK_ATT_DBG") ? atoi(getenv("INK_ATT_DBG")) : 0;  // 1: skip scores, 2: skip P.V
         const int att_dbg = att_dbg_env;
         const int ch = chunk;
-        const bool share_v = !swa && !kv4 && ratio == 3 && !(att_dbg & 2);
+        const bool share_v = !swa && ratio == 3 && !(att_dbg & 2);
         // one launcher, two work-group sizes: 128 threads for the sliding-window layers (<= 1024 keys, 64-key
         // chunks), 256 for full attention (measured 2026-11-24: 128 is better for SWA and short context, 256 at depth)
         auto run_attn = [&](auto awg_c) {
@@ -2081,6 +2095,67 @@ void FastEngine::visit(const Visit & v) {
                     l[j] = ls;
                 }
                 if constexpr (AWG == 256) {
+                    if (share_v && kv4) {
+                        // 4-bit cache: a sub-group per key stripe (16), a lane per 8 dims (one 4-byte word, a whole
+                        // 64-byte row per sub-group and key), each V value weighted for the three query heads at once.
+                        // (The per-head loop below read every V row three times: at 80k it was 2.8 of 4.6 ms.)
+                        const auto sg = it.get_sub_group();
+                        const int lane = (int) sg.get_local_id()[0], sgid = (int) sg.get_group_id()[0];
+                        const int d = lane * 8;
+                        const int nk = sycl::min(ch, pos - k0 + 1);
+                        float acc[3][8] = {};
+                        for (int k = sgid; k < nk; k += NSGA) {
+                            const int kk = k0 + k;
+                            const size_t vi = ((size_t) kvh * kvlen + (ring ? kk % ring : kk)) * HD + d;
+                            const uint32_t raw = *(const uint32_t *) ((const uint8_t *) vch + vi / 2);
+                            const float ds = (float) vsc[vi / 32];
+                            const float w0 = sp[k] * ds, w1 = sp[FCH + k] * ds, w2 = sp[2 * FCH + k] * ds;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                const uint32_t by = (raw >> (8 * b)) & 0xFFu;
+                                const float v0 = (float) ((int) (by & 15) - 8), v1 = (float) ((int) (by >> 4) - 8);
+                                acc[0][2 * b] += w0 * v0;
+                                acc[0][2 * b + 1] += w0 * v1;
+                                acc[1][2 * b] += w1 * v0;
+                                acc[1][2 * b + 1] += w1 * v1;
+                                acc[2][2 * b] += w2 * v0;
+                                acc[2][2 * b + 1] += w2 * v1;
+                            }
+                        }
+                        // 16 stripes into the 8 slots of vpart: the first half writes, the second adds
+                        for (int ph = 0; ph < 2; ++ph) {
+                            if (sgid / 8 == ph) {
+                                const int slot = sgid % 8;
+                                for (int j = 0; j < 3; ++j) {
+                                    const sycl::float4 a0(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+                                    const sycl::float4 a1(acc[j][4], acc[j][5], acc[j][6], acc[j][7]);
+                                    sycl::float4 * o = &vpart[((slot * 3 + j) * HD + d) / 4];
+                                    if (ph == 0) {
+                                        o[0] = a0;
+                                        o[1] = a1;
+                                    } else {
+                                        o[0] += a0;
+                                        o[1] += a1;
+                                    }
+                                }
+                            }
+                            sycl::group_barrier(grp);
+                        }
+                        if (t < HD) {
+                            const auto * p = reinterpret_cast<const float *>(vpart.template get_multi_ptr<sycl::access::decorated::no>().get());
+                            for (int j = 0; j < 3; ++j) {
+                                float * out = part + ((size_t) (h0 + j) * pstride + c) * (HD + 2);
+                                float sum = 0.0f;
+                                for (int r = 0; r < 8; ++r) sum += p[(r * 3 + j) * HD + t];
+                                out[2 + t] = sum;
+                                if (t == 0) {
+                                    out[0] = m[j];
+                                    out[1] = l[j];
+                                }
+                            }
+                        }
+                        return;
+                    }
                     if (share_v) {
                         // Each sub-group owns 64 output columns for one of eight key stripes.
                         // Sharing each V load across the three query heads also avoids contended local atomics.

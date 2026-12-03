@@ -109,6 +109,10 @@ class Engine:
         self.n_vocab = L.ink_n_vocab(self.h)
         L.ink_chunk.argtypes = [ctypes.c_void_p]
         self.chunk = L.ink_chunk(self.h)
+        self.max_check = 8  # tokens a check runs on the fast path (older libraries: 8)
+        if hasattr(L, "ink_max_check"):
+            L.ink_max_check.argtypes = [ctypes.c_void_p]
+            self.max_check = L.ink_max_check(self.h)
         self.logits = np.zeros(self.n_vocab, dtype=np.float32)
         self.lp = self.logits.ctypes.data_as(f32p)
         self._vlogits = None
@@ -654,6 +658,10 @@ class Server:
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
+        # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
+        # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
+        copy_long = min(15, getattr(self.eng, "max_check", 8) - 1)
+        copy_cur = copy_k
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
         spec_steps = spec_drafted = spec_accepted = 0
@@ -682,10 +690,12 @@ class Server:
                     break
             draft = []
             draft_q = None
+            copy_draft = False
             if drafter is not None:
                 drafter.append(t)
-                max_draft = min(copy_k, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 draft = drafter.propose(max_draft)
+                copy_draft = bool(draft)
             if not draft and spec_dflash2:
                 max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
@@ -732,6 +742,8 @@ class Server:
                 spec_steps += 1
                 spec_drafted += len(draft)
                 spec_accepted += a
+                if copy_draft:
+                    copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
                 stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
                 if stop_i is not None:
                     self.eng.commit(stop_i + 1)

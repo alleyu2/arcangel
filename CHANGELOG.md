@@ -16,6 +16,23 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Speculative decoding faster** (B580, UD-Q2_K_XL, server at temperature 0): edits 227 -> ~265 tok/s, code
+  ~150 -> ~160, an 87k-token prompt 63-72 -> 73-86; replayed greedy traces: code 141 -> ~170, prose 131 -> ~154.
+  - The DFlash2 check-size policy learns how often its confidence bins are accepted while serving (the fitted
+    table is the prior), and its step / check costs are today's: the old defaults priced a check of 8 at 53 ms
+    (now ~27), so it almost never drafted 7 tokens.
+  - Checks of up to 16 tokens on the fast path (longer ones took the prompt path: 270+ ms for 12). A copy draft that
+    was kept whole earns a 15-token draft next (`ink_max_check` tells the server the limit).
+  - A check's full attention on the matrix units for checks of 8 and 16 (80k context: a check of 8 49 -> 39 ms),
+    the 16-token checks also for the sliding-window layers, with chunks that grow with depth so their partials fit
+    in the prompt pool. Sliding-window checks read V from local memory; the striped P.V no longer uses local float
+    atomics.
+  - Decode attention with the 4-bit cache reads each V row once for the three query heads (80k: 4.6 -> 3.4 ms a
+    step).
+  - The LM head of checks of 4 and 8, and of DFlash2 drafts, on the matrix units (check of 8: 1.23 -> 0.80 ms).
+  - The check buffers are part of the start-up memory plan.
+- Docker: apt retries downloads (a Launchpad PPA outage failed the nightly image build with exit code 100).
+
 - Fix: on two cards, DFlash2 no longer fails to load at large contexts (192k on two B580s, issue #15). The
   speculative checks' command graphs, and the check buffers they need, were built when the engine loaded, before
   the drafter, in VRAM the start-up planning did not count. They are now built before the first check, after the

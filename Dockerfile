@@ -12,6 +12,7 @@ RUN test "$TARGETARCH" = amd64 || { echo 'ArcAngel requires linux/amd64' >&2; ex
 RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=arcangel-noble-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && mkdir -p /etc/apt/keyrings \

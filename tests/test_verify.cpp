@@ -116,7 +116,7 @@ int main(int argc, char ** argv) {
             }
             std::printf("\n=== PROFILE decode step ===\n");
             eng.print_profile();
-            for (int n : {2, 4, 8}) {
+            for (int n : {2, 4, 8, 12}) {  // 12: the 16-token check graph
                 std::vector<int> d(seq.begin(), seq.begin() + n);
                 eng.restore(s0);
                 eng.verify(d, L);

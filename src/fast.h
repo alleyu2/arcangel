@@ -62,7 +62,7 @@ public:
     // cache entries it wrote at `pos` are overwritten by the full step(token, pos) that follows.
     const std::vector<float> & draft(int token, int pos, int n_pass);
     static constexpr int VMAX = 16;
-    static constexpr int VFAST = 8;
+    static constexpr int VFAST = 16;
     const std::vector<float> & verify(const std::vector<int> & tokens, int pos0);
     std::vector<int32_t> verify_argmax(const std::vector<int> & tokens, int pos0);
 
@@ -102,7 +102,7 @@ public:
     size_t place_group(int G, uint8_t * base, size_t cap, bool measure = false);  // group-dependent prompt scratch
     bool ts_on_ = false;  // offload: the group scratch lives in the hot-expert cache's VRAM (refilled after a prompt)
     struct MemPlan {
-        uint64_t need = 0, kv_bytes = 0, buffer_bytes = 0, prompt_bytes = 0;
+        uint64_t need = 0, kv_bytes = 0, buffer_bytes = 0, prompt_bytes = 0, check_bytes = 0;  // buffer_bytes includes check_bytes
         std::vector<int> kv_len;
         PromptScratch ps;
         int dq_min = 0;
@@ -160,6 +160,8 @@ public:
     // codebook in local memory for the expert gate-up kernels (decode and checks); env INK_STAGE_GU=0 turns it off.
     // (stage_tabs above was measured while grid64() did not know the repacked R formats, i.e. staged nothing.)
     bool stage_gu = true;
+    int vpmax_ = 0;  // the 16-token checks' most attention chunks (init_verify)
+    bool vattn_x_ = true;  // a check's full attention on the matrix units (INK_VATTN_X=0: the vector kernel)
     // fused small steps (env INK_FUSE=0 goes back): the int8 copy of the FFN input in the kernel that writes it, the
     // down kernel's int8 activations in the gate-up epilogue, the attention sinks in qkv_post. (Tried: the router
     // matvec and top-k in one launch, the last work-group doing the top-k: 0.73 against 0.55 ms a token.)
@@ -380,9 +382,9 @@ private:
     std::vector<VMvJob *> vjob_cache_;
     size_t vjob_next_ = 0;
     bool vjobs_only_ = false;
-    std::unique_ptr<ExecGraph> vgraphs_[3];
-    std::vector<std::unique_ptr<ExecGraph>> vsegs_[3];  // offload: each check size's graph segments
-    std::vector<std::array<int, 2>> vsegk_[3];          // after each segment: the host's part (kind, layer) or -1
+    std::unique_ptr<ExecGraph> vgraphs_[4];
+    std::vector<std::unique_ptr<ExecGraph>> vsegs_[4];  // offload: each check size's graph segments
+    std::vector<std::array<int, 2>> vsegk_[4];          // after each segment: the host's part (kind, layer) or -1
     std::unique_ptr<ModGraph> vrec_;
     int vrec_bi_ = 0;
     bool vseg_fail_ = false;

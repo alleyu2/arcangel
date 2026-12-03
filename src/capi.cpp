@@ -45,7 +45,7 @@ struct CostTimer {
     int pos;  // where it runs
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     ~CostTimer() {
-        if (!d) return;
+        if (!d || n > 8) return;  // the drafter's checks are at most 8 tokens (longer ones: copy drafts)
         const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
         d->note_cost(n == 1 ? ink::Dflash2Engine::STEP : n == 2 ? ink::Dflash2Engine::CHECK2
                      : n <= 4 ? ink::Dflash2Engine::CHECK4 : ink::Dflash2Engine::CHECK8, ms, pos);
@@ -124,6 +124,8 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) { return ((Handle *) hp)->eng->hp().n_vocab; }
 int ink_chunk(void * hp) { return ((Handle *) hp)->eng->prefill_chunk(); }
+// the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
+int ink_max_check(void *) { return ink::FastEngine::VFAST; }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then
 // ink_commit(keep) to keep the first `keep` (decoding continues at pos0 + keep).
@@ -292,7 +294,10 @@ int ink_dflash2_open(void * hp, const char * dir) {
 int ink_dflash2_inject(void * hp, int n, int pos0) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->dflash2) h->dflash2->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
+        if (h->dflash2) {
+            h->dflash2->note_kept(n - 1);  // n = accepted + 1 after a check of its draft
+            h->dflash2->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
+        }
         return 0;
     });
 }

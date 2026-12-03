@@ -432,6 +432,74 @@ void k_df_head_rr(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, 
     });
 }
 
+// The same head on the matrix units (k_head_q4k_x in verify.cpp, the checks' version): a sub-group per 16 rows, a lane
+// unpacking its row's 64-value group into int8 B tiles in local memory, the K draft rows' activations as one 8-row
+// A tile (rows past K are ignored).
+template <int K>
+void k_df_head_x(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, const float * xsum, int rows, float * y) {
+    namespace xmx = sycl::ext::oneapi::experimental::matrix;
+    static_assert(K <= 8, "one 8-row tile");
+    constexpr int nblk = D / 32, ngrp = nblk / 2;
+    const size_t groups = ((size_t) rows + RPG * 16 - 1) / (RPG * 16);
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> sB((size_t) RPG * 256, cgh);
+        cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto sg = it.get_sub_group();
+            const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            const int r0 = (int) (it.get_group(0) * RPG + sgid) * 16;
+            if (r0 >= rows) return;
+            const int row = sycl::min(r0 + lane, rows - 1);
+            int32_t * my = &sB[(size_t) sgid * 256];
+            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<int8_t *>(my));
+            auto xa = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(xq);
+            float acc[8] = {};
+            const uint8_t * rp = w.p + (size_t) row * w.rb;
+            const uint8_t * ra = w.a + (size_t) row * w.arb, * ra2 = w.a2 + (size_t) row * w.arb2;
+            for (int g = 0; g < ngrp; ++g) {
+                const int ib0 = 2 * g, ib1 = 2 * g + 1;
+                const sycl::uint4 a4 = *(const sycl::uint4 *) (rp + (size_t) g * 32), b4 = *(const sycl::uint4 *) (rp + (size_t) g * 32 + 16);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    my[k * 16 + lane] = (int32_t) (a4[k] & 0x0F0F0F0Fu);
+                    my[(4 + k) * 16 + lane] = (int32_t) (b4[k] & 0x0F0F0F0Fu);
+                    my[128 + k * 16 + lane] = (int32_t) ((a4[k] >> 4) & 0x0F0F0F0Fu);
+                    my[128 + (4 + k) * 16 + lane] = (int32_t) ((b4[k] >> 4) & 0x0F0F0F0Fu);
+                }
+                const uint16_t dd = q::rd16(ra2 + (ib0 / 8) * 4), dm = q::rd16(ra2 + (ib0 / 8) * 4 + 2);
+                const float fd = q::f16((const uint8_t *) &dd), fm = q::f16((const uint8_t *) &dm);
+                const float s0 = fd * (float) ra[2 * ib0], m0 = -fm * (float) ra[2 * ib0 + 1];
+                const float s1 = fd * (float) ra[2 * ib1], m1 = -fm * (float) ra[2 * ib1 + 1];
+                sycl::group_barrier(sg);
+                xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::b, 32, 16, xmx::layout::ext_intel_packed> fb0, fb1;
+                xmx::joint_matrix_load(sg, fb0, pB, 64);
+                xmx::joint_matrix_load(sg, fb1, pB + 512, 64);
+                xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::a, 8, 32, xmx::layout::row_major> fa0, fa1;
+                xmx::joint_matrix_load(sg, fa0, xa + ib0 * 32, D);
+                xmx::joint_matrix_load(sg, fa1, xa + ib1 * 32, D);
+                xmx::joint_matrix<sycl::sub_group, int32_t, xmx::use::accumulator, 8, 16> c0, c1;
+                xmx::joint_matrix_fill(sg, c0, 0);
+                xmx::joint_matrix_fill(sg, c1, 0);
+                xmx::joint_matrix_mad(sg, c0, fa0, fb0, c0);
+                xmx::joint_matrix_mad(sg, c1, fa1, fb1, c1);
+                int r = 0;
+                xmx::joint_matrix_apply(sg, c0, [&](int32_t & v) {
+                    if (r < K) acc[r] += s0 * xd[r * nblk + ib0] * (float) v + m0 * xsum[r * nblk + ib0];
+                    ++r;
+                });
+                r = 0;
+                xmx::joint_matrix_apply(sg, c1, [&](int32_t & v) {
+                    if (r < K) acc[r] += s1 * xd[r * nblk + ib1] * (float) v + m1 * xsum[r * nblk + ib1];
+                    ++r;
+                });
+                sycl::group_barrier(sg);
+            }
+            if (r0 + lane < rows)
+                #pragma unroll
+                for (int m = 0; m < K; ++m) y[(size_t) m * rows + r0 + lane] = acc[m];
+        });
+    });
+}
+
 // gate/up with RR output rows per sub-group (2 RR weight rows): each activation block loaded serves them all
 // (2 rows: 0.46 ms a draft, one row: 0.59)
 template <int MM, bool Q4, int RR>
@@ -842,15 +910,16 @@ Dflash2Engine::Dflash2Engine(sycl::queue & q, const Model & target, const Dflash
     : q_(q), target_(target), dm_(dm), hp_(dm.hp) {
     const int nh = hp_.n_head, nkv = hp_.n_head_kv, kvw = nkv * HD;
     ring_ = hp_.window + 64;
-    // B580, UD-Q2_K_XL, 4-bit KV (test-verify, 2026-11-28): step / check 2 / 4 / 8 at 2k and at 80k of context;
-    // each depth range starts from the interpolation at its middle and then follows what is measured here
+    // B580, UD-Q2_K_XL, 4-bit KV (test-verify kernel times + ~1 ms of host work, 2026-12-03): step / check 2 / 4 / 8 at
+    // 2k and at 80k of context; each depth range starts from the interpolation at its middle and then follows what is
+    // measured here (a check size not measured yet follows the measured step: cost())
     {
-        const float lo[4] = {14.75f, 23.2f, 32.6f, 52.4f}, hi[4] = {20.5f, 43.1f, 55.9f, 82.9f};
+        const float lo[4] = {13.4f, 16.5f, 20.5f, 29.5f}, hi[4] = {17.6f, 23.8f, 30.4f, 40.0f};
         const float mid[4] = {4096, 20480, 49152, 90000};
         for (int b = 0; b < 4; ++b) {
             const float t = std::clamp((mid[b] - 2000.0f) / 78000.0f, 0.0f, 1.2f);
-            for (int c = 0; c < 4; ++c) cost_[b][c] = lo[c] + t * (hi[c] - lo[c]);
-            cost_[b][DRAFT] = 6.0f;
+            for (int c = 0; c < 4; ++c) cost_[b][c] = cost0_[b][c] = lo[c] + t * (hi[c] - lo[c]);
+            cost_[b][DRAFT] = cost0_[b][DRAFT] = 6.0f;
         }
     }
     nc_ = (hp_.window + SCH - 1) / SCH;
@@ -912,6 +981,10 @@ Dflash2Engine::Dflash2Engine(sycl::queue & q, const Model & target, const Dflash
 }
 
 Dflash2Engine::~Dflash2Engine() {
+    if (getenv("INK_DF_DEBUG")) {
+        for (int b = 0; b < 10; ++b) std::fprintf(stderr, "bin %d: seen %.0f kept %.0f\n", b, seen_[b], kept_[b]);
+        for (int c = 0; c < 5; ++c) std::fprintf(stderr, "cost %d: %.2f ms (%d samples)\n", c, eff_cost((Cost) c, 0), n_cost_[0][c]);
+    }
     q_.wait();
     for (void * p : allocs_) sycl::free(p, q_);
 }
@@ -1007,7 +1080,9 @@ void Dflash2Engine::record_draft(int K) {
     k_dspark_quant_lm(q_, hfin_, K, dk, xq_, xd_, lsum_);
     auto head = [&](auto kc) {
         constexpr int KK = decltype(kc)::value;
-        if (o.ktype == q::Q4_KR) k_df_head_rr<KK, 4>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
+        static const bool hx = !getenv("INK_DF_HEAD_X") || std::string(getenv("INK_DF_HEAD_X")) != "0";
+        if (o.ktype == q::Q4_KR && hx && KK >= 3) k_df_head_x<KK>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
+        else if (o.ktype == q::Q4_KR) k_df_head_rr<KK, 4>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
         else
             dispatch_type(o.ktype, [&](auto tag) {
                 constexpr uint32_t T = decltype(tag)::value;
@@ -1091,14 +1166,40 @@ void Dflash2Engine::restore(const Snapshot & s) {
 static const float kConfEdge[] = {0.0f, 0.2f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 0.95f, 0.99f};
 static const float kConfAcc[] = {0.09f, 0.21f, 0.29f, 0.40f, 0.43f, 0.53f, 0.62f, 0.73f, 0.82f, 0.98f};
 
+static int conf_bin(float c) {
+    int b = 0;
+    for (int i = 1; i < 10; ++i)
+        if (c >= kConfEdge[i]) b = i;
+    return b;
+}
+
+// the fitted rate as 16 observations of prior, then what this server measured (greedy serving keeps far more than
+// the temperature-1 fit: on greedy traces the fixed 7-token check beat the fitted policy by 12% on code)
+float Dflash2Engine::acc_rate(float c) const {
+    const int b = conf_bin(c);
+    constexpr float W = 16.0f;
+    return (kConfAcc[b] * W + kept_[b]) / (W + seen_[b]);
+}
+
+void Dflash2Engine::note_kept(int a) {
+    if (chk_k_ <= 0) return;
+    for (int i = 0; i < chk_k_ && i <= a; ++i) {
+        const int b = conf_bin(chk_conf_[i]);
+        seen_[b] += 1.0f;
+        if (i < a) kept_[b] += 1.0f;
+        if (seen_[b] > 512.0f) {  // a moving window: the recent requests count most
+            seen_[b] *= 0.5f;
+            kept_[b] *= 0.5f;
+        }
+    }
+    chk_k_ = 0;
+}
+
 int Dflash2Engine::pick(int max_k, int pos) const {
-    auto p = [](float c) {
-        int b = 0;
-        for (int i = 1; i < 10; ++i)
-            if (c >= kConfEdge[i]) b = i;
-        return kConfAcc[b];
-    };
-    const float * cost = cost_[depth_bin(pos)];
+    auto p = [this](float c) { return acc_rate(c); };
+    const int db = depth_bin(pos);
+    float cost[5];
+    for (int c = 0; c < 5; ++c) cost[c] = eff_cost((Cost) c, db);
     const float d = cost[DRAFT];
     float best = 1.0f / (d + cost[STEP]);
     int bk = 0;
@@ -1120,8 +1221,18 @@ int Dflash2Engine::pick(int max_k, int pos) const {
     return bk;
 }
 
+// a cost measured a few times here, else its default scaled like the measured step (a size the policy never picks is
+// never measured: with a stale default it would never be picked)
+float Dflash2Engine::eff_cost(Cost c, int db) const {
+    if (n_cost_[db][c] >= 4 || c == STEP || c == DRAFT) return cost_[db][c];
+    return cost0_[db][c] * (n_cost_[db][STEP] >= 4 ? cost_[db][STEP] / cost0_[db][STEP] : 1.0f);
+}
+
 void Dflash2Engine::note_cost(Cost c, float ms, int pos) {
-    float & v = cost_[depth_bin(pos)][c];
+    const int db = depth_bin(pos);
+    if (n_cost_[db][c] < 4 && c != STEP && c != DRAFT) cost_[db][c] = eff_cost(c, db);  // start from the scaled default
+    ++n_cost_[db][c];
+    float & v = cost_[db][c];
     // 10% per sample, each sample clamped to [0.5, 1.5] x the estimate: one slow call (a graph rebuild, a stash, the
     // desktop) cannot make a check size look twice as dear for the next dozen decisions, a real trend still gets through
     // (2026-11-28: 25% unclamped let single 54-62 ms spikes steer the policy, 3-5% slower on replayed traces)
@@ -1161,6 +1272,8 @@ int Dflash2Engine::next_draft(int last_tok, int pos, const int32_t * recent, int
 }
 
 void Dflash2Engine::note_pick(int k) {
+    chk_k_ = k;
+    std::memcpy(chk_conf_, conf_, sizeof(chk_conf_));
     if (k > 0) backoff_ = 1;
     else if (last_fresh_) {  // a fresh draft not worth checking: skip the next few drafts (1, 2, 4 steps)
         skip_ = backoff_;

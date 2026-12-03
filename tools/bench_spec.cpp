@@ -10,6 +10,7 @@
 //   --policy conf|fixed             conf (default): the server's DFlash2 loop (reuse, back-off, check 0/1/3/7 by the
 //                                   selector's confidence); fixed: draft and check --dk tokens every step
 //   --ck N                          copy draft length (default 3, the server's without DFlash2)
+//   --ck-long N                     after a copy draft kept whole, copy drafts of up to N (the server's: 15)
 //   --dk N                          --policy fixed: DFlash2 draft length (1, 3 or 7; default 7)
 //   --ctx N                         context (default: trace length rounded up + 1024)
 //   --log FILE                      --policy fixed: a line per draft, the accepted count then the selector's confidence
@@ -68,12 +69,13 @@ int main(int argc, char ** argv) {
             return 2;
         }
         std::string mode = "none", ddir, logp, policy = "conf";
-        int ck = 3, dk = 7, n_ctx = 0;
+        int ck = 3, dk = 7, n_ctx = 0, ck_long = 0;
         for (int i = 4; i + 1 < argc; i += 2) {
             const std::string a = argv[i];
             if (a == "--mode") mode = argv[i + 1];
             else if (a == "--dflash2") ddir = argv[i + 1];
             else if (a == "--ck") ck = atoi(argv[i + 1]);
+            else if (a == "--ck-long") ck_long = atoi(argv[i + 1]);
             else if (a == "--dk") dk = atoi(argv[i + 1]);
             else if (a == "--ctx") n_ctx = atoi(argv[i + 1]);
             else if (a == "--log") logp = argv[i + 1];
@@ -94,7 +96,10 @@ int main(int argc, char ** argv) {
         ink::GgufFile f(argv[1]);
         sycl::queue q = ink::make_queue(false);
         ink::Model model(q, f, true);
+        // as the server: room for the drafter while the engine sizes its prompt buffers
+        if (!std::getenv("INK_RESERVE_MB") && mode != "none" && mode != "copy") setenv("INK_RESERVE_MB", "330", 1);
         ink::FastEngine eng(q, model, n_ctx, true, 1024, std::getenv("INK_KV") ? std::atoi(std::getenv("INK_KV")) : 4);
+        unsetenv("INK_RESERVE_MB");
         std::unique_ptr<ink::Dflash2Model> dm;
         std::unique_ptr<ink::Dflash2Engine> df;
         if (use_df) {
@@ -117,11 +122,13 @@ int main(int argc, char ** argv) {
         q.wait();
         int pos = n0;
         long steps = 0, checks = 0, drafted = 0, accepted = 0, picks[8] = {};
+        int ck_cur = ck;
         const auto t0 = clk::now();
         while (pos < (int) N - 1) {
             const int t = toks[pos], room = (int) N - 1 - pos;
             if (use_copy) lk.append(t);
-            std::vector<int> d = use_copy ? lk.propose(std::min(ck, room)) : std::vector<int>{};
+            std::vector<int> d = use_copy ? lk.propose(std::min(ck_cur, room)) : std::vector<int>{};
+            const bool copy_d = !d.empty();
             bool fixed_df = false;  // a --policy fixed DFlash2 draft (logged with its outcome)
             if (d.empty() && use_df) {
                 d.resize(7);
@@ -150,11 +157,12 @@ int main(int argc, char ** argv) {
                 batch.insert(batch.end(), d.begin(), d.end());
                 eng.verify_argmax(batch, pos);
                 const int n = (int) batch.size();
-                if (df) df->note_cost(n == 2 ? ink::Dflash2Engine::CHECK2 : n <= 4 ? ink::Dflash2Engine::CHECK4 : ink::Dflash2Engine::CHECK8,
-                                      ms_since(ts), pos);
+                if (df && n <= 8) df->note_cost(n == 2 ? ink::Dflash2Engine::CHECK2 : n <= 4 ? ink::Dflash2Engine::CHECK4 : ink::Dflash2Engine::CHECK8,
+                                                ms_since(ts), pos);
                 int a = 0;
                 while (a < (int) d.size() && d[a] == toks[pos + 1 + a]) ++a;
                 eng.commit(a + 1);
+                if (df) df->note_kept(a);
                 if (df) df->inject(eng.tap_feats(), eng.tap_cap(), a + 1, pos);
                 if (logf && fixed_df) {  // calibration data: accepted count, then the selector's confidence per slot
                     std::fprintf(logf, "%d", a);
@@ -164,6 +172,8 @@ int main(int argc, char ** argv) {
                 ++checks;
                 drafted += (long) d.size();
                 accepted += a;
+                if (copy_d && ck_long > 0)  // as the server: a copy run kept whole earns a long draft next
+                    ck_cur = a == (int) d.size() ? ck_long : 2 * a < (int) d.size() ? ck : ck_cur;
                 adv = a + 1;
             }
             if (use_copy)
