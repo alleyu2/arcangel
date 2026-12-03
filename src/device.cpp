@@ -115,8 +115,15 @@ sycl::queue make_queue(bool profiling) {
 std::vector<int> auto_prompt_chunks(const sycl::device & dev) {
     const bool big = !dev.get_info<sycl::info::device::host_unified_memory>() &&
                      dev.get_info<sycl::info::device::max_compute_units>() >= 256;  // EUs: 8 a Xe-core
+#ifdef INK_MKL
+    // the library prompt path: 2048-token chunks, grouped into ~8k-token visit-major groups (FastEngine), read a long
+    // prompt as fast as 4096 with half the per-chunk buffers (B580, 8k prompt: ~2,670 tok/s against ~1,000)
+    (void) big;
+    return {2048, 1024, 512, 256, 128};
+#else
     if (big) return {2048, 1024, 512, 256, 128};
     return {1024, 512, 256, 128};
+#endif
 }
 
 DeviceInfo describe(const sycl::device & dev) {

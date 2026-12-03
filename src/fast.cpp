@@ -1146,6 +1146,48 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         std::fprintf(stderr, "memory: KV %.0f MiB (%d slots), prompt buffers %.0f MiB (%zu floats/token, n_vectors %zu), total %.0f MiB\n",
                      kv / 1048576.0, h.n_slot(), bfloats * 4 / 1048576.0, bfloats / TB_, nvec, need / 1048576.0);
     }
+#ifdef INK_MKL
+    // the library (oneMKL) prompt path, on by default when built in: dense GEMMs from INK_DQ tokens (0: off), the experts
+    // through it (INK_DQE=0: off), and visit-major groups of chunks (INK_VGROUP; auto: up to 8k tokens a group, as many
+    // chunks as the free VRAM holds). Its scratch counts toward the check below, so the automatic chunk size fits.
+    dq_min_ = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : (TB_ >= 64 ? 64 : 0);
+    dqe_ = getenv("INK_DQE") ? atoi(getenv("INK_DQE")) != 0 : TB_ >= 64;
+    if (dq_min_ > 0 || dqe_) {
+        int extent = 0, maxw = 0;
+        for (const LayerW & L : m.layers) {
+            if (L.rel_bias.ok()) extent = std::max(extent, (int) L.rel_bias.ne[1]);
+            for (const W * w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.gate}) if (w->ok()) maxw = std::max<int>(maxw, (int) (w->ne[0] * w->ne[1]));
+        }
+        const uint64_t nu = h.n_used, nff = h.n_ff, nvec2 = nvec;
+        auto mkl_bytes = [&](int G) {  // scratch of the library path with groups of G chunks
+            const uint64_t T = (uint64_t) G * TB_, np = T * nu;
+            uint64_t b = 0;
+            if (dqe_) {
+                const uint64_t rows = np * 3 / 8;  // one batch of ~np / 4 pairs, with room for uneven experts
+                b += rows * (D + 3 * nff) * 2 + np * D * 2 + np * 4 + T * D * 2 + 2 * nff * D * 2;
+            }
+            b += (uint64_t) TB_ * h.n_head * extent * 2 + ((uint64_t) TB_ * h.n_head * 16 + (uint64_t) extent * 16) * 2;  // bias table
+            b += 2ull * h.n_head_kv * HD * std::min<uint64_t>(n_ctx, 16384 + 64) * 2;                                    // packed K / V
+            b += (uint64_t) maxw * 2 + (uint64_t) TB_ * 4608 * 2;                                                         // dense unpack
+            if (G > 1) b += (uint64_t) (G - 1) * (3 * TD * 4 + nvec2 * TD * 2) + 2 * T * D * 4 + T * (256 + 3 * nu) * 4;
+            return b;
+        };
+        const char * vg = getenv("INK_VGROUP") && *getenv("INK_VGROUP") ? getenv("INK_VGROUP") : nullptr;
+        int G = vg ? std::max(1, atoi(vg)) : (dqe_ ? std::max(1, std::min(8, 8192 / TB_)) : 1);
+        if (!vg) {  // as many chunks as fit (the check below then holds for G = 1 at least)
+            const DeviceInfo d = describe(q_.get_device());
+            const char * rv = getenv("INK_RESERVE_MB");
+            const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
+            while (G > 1 && d.free_bytes && need + mkl_bytes(G) + margin > d.free_bytes) --G;
+        }
+        vgroup_ = G;
+        mkl_reserve_ = mkl_bytes(G);  // allocated on the first prompt: the hot-expert cache leaves it free
+        need += mkl_reserve_;
+        if (getenv("INK_MEM"))
+            std::fprintf(stderr, "memory: oneMKL prompt path %.0f MiB (visit-major groups of %d chunks), total %.0f MiB, free %.0f MiB\n",
+                         mkl_bytes(G) / 1048576.0, G, need / 1048576.0, describe(q_.get_device()).free_bytes / 1048576.0);
+    }
+#endif
     Model::check_fits(q_, need, "the fast engine's caches and prompt buffers");
 
     for (int s = 0; s < h.n_slot(); ++s) {
@@ -1291,7 +1333,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             const char * rv = getenv("INK_RESERVE_MB");
             const uint64_t reserve = (768ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
             const DeviceInfo di = describe(q_.get_device());
-            budget = di.free_bytes > reserve ? di.free_bytes - reserve : 0;
+            budget = di.free_bytes > reserve + mkl_reserve_ ? di.free_bytes - reserve - mkl_reserve_ : 0;
         }
         cache_slots_ = per_slot ? (int) std::min<size_t>(h.n_expert, budget / per_slot) : 0;
         ecache_.resize(h.n_layer);

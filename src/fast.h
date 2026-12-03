@@ -87,6 +87,10 @@ public:
     int n_ctx() const { return n_ctx_; }
 
     bool use_xmx = true;
+    int dq_min_ = 0;    // oneMKL prompt GEMMs from this many tokens (0: off; INK_DQ)
+    bool dqe_ = false;  // experts through oneMKL (INK_DQE)
+    int vgroup_ = 1;    // visit-major prompt: chunks a group (INK_VGROUP)
+    uint64_t mkl_reserve_ = 0;  // bytes the oneMKL prompt path allocates on the first prompt
     bool gate_up_r = true;  // multi-row codebook gate-up (A/B switch, env INK_GUR=0)
     bool down_q8 = true;  // expert down with int8 activations (DP4A) for NVFP4 / Q2_0 (A/B switch, env INK_DOWNQ8=0)  // prompt matrix multiplies on the XMX units (A/B switch)
 

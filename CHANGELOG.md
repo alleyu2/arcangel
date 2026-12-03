@@ -16,6 +16,20 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Prompt reading ~2.5x faster** (B580, UD-Q2_K_XL, an 8k prompt in `bench-prefill`: ~1,000 -> ~2,500 tok/s; ~2,700
+  with more free VRAM). The prompt path's matrix multiplies now go through oneMKL's SYCL BLAS: weights unpacked to
+  fp16 and multiplied on the matrix units by the library, experts one at a time. Chunks of 2048 tokens run each
+  layer's experts for a group of chunks together (twice the tokens per expert, weights unpacked once a group); the
+  group size follows the free VRAM. On by default when oneMKL is found at build time: the installer offers to
+  install it (`intel-oneapi-mkl-sycl` on Arch, `intel-oneapi-mkl-sycl-devel` from Intel's repository on
+  Debian/Ubuntu/Fedora, ~2 GB on disk); without it ArcAngel builds as before. `-DINK_MKL=OFF` builds without it;
+  `INK_DQ=0` / `INK_DQE=0` / `INK_VGROUP=1` turn its parts off at run time. Not yet in the Docker image.
+- **Decode ~20% faster** (B580, UD-Q2_K_XL: 69.7 -> 84 tok/s at short context, 78.7 at 8k) and **speculative
+  checks ~30% cheaper** (8 tokens 41 -> 29 ms): int8 dot products now compile to the packed instruction (the SYCL
+  helper they used unpacked every operand byte by byte), the codebook tables are staged in local memory for the
+  expert gate-up, the LM head and IQ3_XXS rows run on int8, the MXFP4 layer is converted exactly to NVFP4 at load,
+  and the depth mix, top-k and a few small steps were rewritten or fused. Same results (llama.cpp reference KL
+  unchanged).
 - **Arc 130V (Lunar Lake)**, and Lunar Lake laptops with 16 GB: the 130V and 140V share a PCI ID and both come
   with 16 or 32 GB of memory, so the installer picks the recipe by memory (16 GB: UD-Q2_K_XL at 32k, or UD-IQ1_S at
   64k) and names the GPU from the CPU (Core Ultra 5 2xxV: 130V). Same build as the 140V (`lnl_m`); not yet run on

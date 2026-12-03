@@ -564,7 +564,7 @@ void FastEngine::run_bmm(const char * label, const std::vector<BJob> & js, int n
     for (const BJob & j : js)
         if (std::find(order.begin(), order.end(), j.type) == order.end()) order.push_back(j.type);
 #ifdef INK_MKL
-    static const int dq_min = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : 0;  // library GEMM from this many tokens (0: off)
+    const int dq_min = dq_min_;  // library GEMM from this many tokens (0: off)
     const auto lib = [&](const BJob & j) {
         if (dq_min <= 0 || ntok < dq_min || !use_xmx || j.cols % 8) return false;
         int v = 0;
@@ -1403,8 +1403,7 @@ void FastEngine::bexperts(const Visit & v, int n) {
             }
         };
 #ifdef INK_MKL
-        static const bool dqe = getenv("INK_DQE") && atoi(getenv("INK_DQE")) > 0;
-        if (dqe && n >= 64 && stage_parts(L.gate_up, v.ip) <= 1 && stage_parts(L.down, v.ip) <= 1) {
+        if (dqe_ && n >= 64 && stage_parts(L.gate_up, v.ip) <= 1 && stage_parts(L.down, v.ip) <= 1) {
             expert_lib(stage(L.gate_up, v.ip), L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, stage(L.down, v.ip),
                        L.down_s.ok() ? L.down_s.f32() : nullptr, n, bf_, bo_);
             if (link_) xchg("bx_down", bo_, (size_t) n * D);
@@ -1808,10 +1807,9 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
 // the library expert path; not with drafter taps, hooks or tensor parallel.
 bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
 #ifdef INK_MKL
-    static const int G = getenv("INK_VGROUP") ? atoi(getenv("INK_VGROUP")) : 1;
-    static const bool dqe = getenv("INK_DQE") && atoi(getenv("INK_DQE")) > 0;
+    const int G = vgroup_;
     const Hparams & h = hp_;
-    if (G <= 1 || !dqe || !use_xmx || tgt_feats_ || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
+    if (G <= 1 || !dqe_ || !use_xmx || tgt_feats_ || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
     for (int ip = 0; ip < h.n_layer; ++ip)
         if (stage_parts(m_.layers[ip].gate_up, ip) > 1 || stage_parts(m_.layers[ip].down, ip) > 1) return false;
     const size_t TD = (size_t) TB_ * D;
