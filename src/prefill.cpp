@@ -1727,6 +1727,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     if (pos0 + (int) tokens.size() > n_ctx_) throw std::runtime_error("prefill: context is full");
     const Hparams & h = hp_;
     xn_ = 0;
+    if (ts_on_) staged_ = true;  // the prompt scratch overwrites the hot-expert cache: refilled after the prompt
     if (prefill_vmajor(tokens, pos0)) return logits_;
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);

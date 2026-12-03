@@ -98,13 +98,15 @@ public:
     struct MemPlan;
     static MemPlan plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes);
     static double prompt_score(const MemPlan & mp, int TB);
-    struct PromptScratch { uint64_t bt = 0, kvp = 0, bth = 0, dqw = 0, dqx = 0, rows = 0, np = 0, T = 0; int G = 1; } ps_;
+    struct PromptScratch { uint64_t bt = 0, kvp = 0, bth = 0, dqw = 0, dqx = 0, rows = 0, np = 0, T = 0, maxc = 0; int G = 1; } ps_;
+    size_t place_group(int G, uint8_t * base, size_t cap, bool measure = false);  // group-dependent prompt scratch
+    bool ts_on_ = false;  // offload: the group scratch lives in the hot-expert cache's VRAM (refilled after a prompt)
     struct MemPlan {
         uint64_t need = 0, kv_bytes = 0, buffer_bytes = 0, prompt_bytes = 0;
         std::vector<int> kv_len;
         PromptScratch ps;
         int dq_min = 0;
-        bool dqe = false, lib_dropped = false, fits = true;
+        bool dqe = false, lib_dropped = false, fits = true, ts = false;  // ts: offload, the group scratch shares the cache's VRAM
     };
     uint64_t prompt_scratch_bytes_ = 0;
     static constexpr int EXB_ = 4;  // expert pass batches (expert_lib)

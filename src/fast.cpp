@@ -1114,6 +1114,65 @@ void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) 
     }
 }
 
+// The group-dependent prompt scratch for visit-major groups of G chunks: the router input (fp16), the expert pass
+// and the group's chunk states / combined buffers. base == nullptr: device allocations; else carved from [base,
+// base + cap) (the hot-expert cache's VRAM, shared while a prompt is read). measure: only return the bytes.
+size_t FastEngine::place_group(int G, uint8_t * base, size_t cap, bool measure) {
+    const Hparams & h = hp_;
+    const size_t TD = (size_t) TB_ * D, T = (size_t) G * TB_, nu = h.n_used, np = T * nu, nff = h.n_ff;
+    const size_t nvec = (size_t) std::max(1, m_.schedule.n_vectors);
+    const size_t rows = dqe_ ? std::max<size_t>(T, (np + EXB_ - 1) / EXB_) : 0;
+    size_t used = 0;
+    auto take = [&](size_t bytes) -> void * {
+        if (!bytes) return nullptr;
+        if (measure) {
+            used += (bytes + 255) / 256 * 256;
+            return nullptr;
+        }
+        if (!base) return dev<uint8_t>(bytes);
+        void * p = base + used;
+        used += (bytes + 255) / 256 * 256;
+        if (used > cap) throw std::runtime_error("prompt scratch: cache pool layout");
+        return p;
+    };
+    const size_t dqx = (dq_min_ > 0 || dqe_) ? std::max<size_t>((size_t) TB_ * ps_.maxc, T * D) : 0;
+    void * p = take(dqx * 2);
+    if (!measure && dqx) dq_x_ = (sycl::half *) p, dq_xn_ = dqx;
+    if (dqe_) {
+        void * xh = take(T * D * 2), * xg = take(rows * D * 2), * gu = take(rows * 2 * nff * 2), * act = take(rows * nff * 2);
+        void * dg = take(np * D * 2), * inv = take(np * 4);
+        if (!measure) {
+            ex_xh_ = xh, ex_xh_n_ = T * D * 2;
+            ex_xg_ = xg, ex_xg_n_ = rows * D * 2;
+            ex_gu_ = gu, ex_gu_n_ = rows * 2 * nff * 2;
+            ex_act_ = act, ex_act_n_ = rows * nff * 2;
+            ex_dg_ = dg, ex_dg_n_ = np * D * 2;
+            ex_inv_ = inv, ex_inv_n_ = np * 4;
+        }
+    }
+    if (G > 1) {
+        std::vector<ChunkState> st{{bxa_, bxb_, bprelude_, bstore_}};
+        for (int g = 1; g < G; ++g)
+            st.push_back({(float *) take(TD * 4), (float *) take(TD * 4), (float *) take(TD * 4), (sycl::half *) take(TD * nvec * 2)});
+        float * f = (float *) take(T * D * 4), * y = (float *) take(T * D * 4), * lg = (float *) take(T * 256 * 4), * w = (float *) take(np * 4);
+        int32_t * ids = (int32_t *) take(np * 4), * pairs = (int32_t *) take(np * 4), * tiles = (int32_t *) take((1 + 3 * (np / 8 + h.n_expert + 1)) * 4);
+        if (!measure) {
+            gmstate_ = st;
+            gmf_ = f, gmy_ = y, gmlogits_ = lg, gmwts_ = w, gmids_ = ids, gmpairs_ = pairs, gmtiles_ = tiles;
+            gmcap_ = (int) T;
+        }
+    }
+    if (!measure) {
+        vgroup_ = G;
+        ps_.G = G;
+        ps_.T = dqe_ ? T : 0;
+        ps_.np = dqe_ ? np : 0;
+        ps_.rows = rows;
+        ps_.dqx = dqx;
+    }
+    return used;
+}
+
 // The engine's VRAM plan for a prompt chunk, without allocating: KV cache, prompt buffers and the prompt scratch
 // (attention bias table, packed K/V window; with oneMKL its unpacked weights / activations, the expert pass and the
 // visit-major groups). Fastest prompt setting that fits `free_bytes` (0: no limit): the largest group, smaller
@@ -1162,6 +1221,7 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
     const uint64_t nu = h.n_used, nff = h.n_ff;
     const uint64_t kvmax = std::min<uint64_t>(16384 + 64, ((uint64_t) n_ctx + 31) / 32 * 32);
     PromptScratch & ps = mp.ps;
+    ps.maxc = maxc;
     ps.bt = (uint64_t) TB * h.n_head * extent;   // halves
     ps.kvp = 2ull * h.n_head_kv * HD * kvmax;     // halves
 #ifdef INK_MKL
@@ -1191,8 +1251,13 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
     // offloaded experts: the hot-expert cache takes the VRAM left after this plan and decode leans on it (B580,
     // UD-Q4_K_XL, 96k: groups of 1 / 2 / 4 -> prompt 1,434 / 1,859 / 2,180 tok/s, cache 11 / 8 / 5 experts a
     // layer, ~0.5 tok/s of decode each), so groups stay at 2 there
+    // offloaded experts: the group-dependent scratch lives in the hot-expert cache's VRAM while a prompt is read (the
+    // cache is refilled after it), so the plan counts groups of 1 and the constructor picks the group the cache holds
     const bool offload = std::find(m.offloaded.begin(), m.offloaded.end(), true) != m.offloaded.end();
-    if (offload && !vg) G = std::min(G, 2);
+    if (offload && !vg && mp.dqe) {
+        G = 1;
+        mp.ts = true;
+    }
     const char * rv = getenv("INK_RESERVE_MB");
     const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
     auto fits = [&](uint64_t b) { return !free_bytes || need + b + margin <= free_bytes; };
@@ -1335,7 +1400,8 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bfforget_ = pool + 8 * TD;
     bfctl_ = pool + 9 * TD;
     bo_ = pool + 7 * TD;
-    // the planned prompt scratch, now (see the plan above): the prompt path only ever uses these
+    // the planned prompt scratch, now (see the plan above): the prompt path only ever uses these. The group-dependent
+    // part (place_group) waits for the hot-expert cache when it is to share the cache's VRAM (mp.ts).
     {
         auto halves = [&](sycl::half *& p, size_t & n, uint64_t count) {
             if (!count) return;
@@ -1346,36 +1412,12 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         halves(kvp_, kvp_n_, ps_.kvp);
         halves(bth_, bth_n_, ps_.bth);
         halves(dq_w_, dq_wn_, ps_.dqw);
-        halves(dq_x_, dq_xn_, ps_.dqx);
-        if (ps_.np) {
-            const uint64_t nff = h.n_ff;
-            auto bytes = [&](void *& p, size_t & n, uint64_t b) {
-                p = dev<uint8_t>(b);
-                n = b;
-            };
-            bytes(ex_xh_, ex_xh_n_, ps_.T * D * 2);
-            bytes(ex_xg_, ex_xg_n_, ps_.rows * D * 2);
-            bytes(ex_gu_, ex_gu_n_, ps_.rows * 2 * nff * 2);
-            bytes(ex_act_, ex_act_n_, ps_.rows * nff * 2);
-            bytes(ex_dg_, ex_dg_n_, ps_.np * D * 2);
-            bytes(ex_w_, ex_w_n_, 2 * nff * D * 2);
-            bytes(ex_inv_, ex_inv_n_, ps_.np * 4);
+        if (dqe_) {
+            ex_w_ = dev<uint8_t>((size_t) 2 * h.n_ff * D * 2);
+            ex_w_n_ = (size_t) 2 * h.n_ff * D * 2;
             ex_offd_ = dev<int32_t>(257);
         }
-        if (ps_.G > 1) {
-            const size_t nvec2 = (size_t) std::max(1, m.schedule.n_vectors);
-            const size_t T = (size_t) ps_.G * TB_, np = T * h.n_used;
-            gmstate_.push_back({bxa_, bxb_, bprelude_, bstore_});
-            for (int g = 1; g < ps_.G; ++g) gmstate_.push_back({dev<float>(TD), dev<float>(TD), dev<float>(TD), dev<sycl::half>(TD * nvec2)});
-            gmf_ = dev<float>(T * D);
-            gmy_ = dev<float>(T * D);
-            gmlogits_ = dev<float>(T * 256);
-            gmwts_ = dev<float>(np);
-            gmids_ = dev<int32_t>(np);
-            gmpairs_ = dev<int32_t>(np);
-            gmtiles_ = dev<int32_t>(1 + 3 * (np / 8 + h.n_expert + 1));
-            gmcap_ = (int) T;
-        }
+        if (!mp.ts) place_group(ps_.G, nullptr, 0);
         q_.wait();
     }
     blogits_ = dev<float>((size_t) TB_ * 256);
@@ -1478,6 +1520,25 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         }
         std::fprintf(stderr, "offload: %d layers' experts on the CPU (%d threads), hot-expert cache %d of %d experts per layer (%zu MiB VRAM)\n",
                      cpu_expert_layers(), cpu_->threads(), cache_slots_, h.n_expert, (size_t) cache_slots_ * per_slot >> 20);
+    }
+    if (mp.ts) {
+        // the largest visit-major group whose scratch fits in the cache's VRAM, used there while a prompt is read
+        // (prefill marks the cache for its refill); without room there, groups of 1 in VRAM of their own (planned)
+        const int gmax = m.shard.on() ? 1 : std::max(1, std::min(8, 8192 / TB_));
+        int G = 0;
+        if (stage_pool_)
+            for (int g = gmax; g >= 1 && !G; --g)
+                if (place_group(g, nullptr, 0, true) <= stage_bytes_) G = g;
+        if (G) {
+            place_group(G, stage_pool_, stage_bytes_);
+            ts_on_ = true;
+        } else {
+            place_group(1, nullptr, 0);
+        }
+        q_.wait();
+        if (getenv("INK_MEM"))
+            std::fprintf(stderr, "memory: offload prompt scratch in the hot-expert cache's VRAM: %s, visit-major groups of %d chunks\n",
+                         ts_on_ ? "yes" : "no", vgroup_);
     }
     prepare_jobs();
     if (use_graph) build_graph();
