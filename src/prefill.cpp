@@ -333,9 +333,15 @@ struct BMix {
     float eps = 1e-6f;
 };
 
-sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
-    return q.parallel_for(sycl::nd_range<1>((size_t) ntok * a.nq * WG, WG), [=](sycl::nd_item<1> it) {
+// NS (stored states) at compile time and all n scores from one local-memory exchange, as k_mix_n in fast.cpp: the
+// runtime-indexed sc[13] went to scratch memory and the n work-group reductions ran back to back
+template <int NS> sycl::event k_bmix_n(sycl::queue & q, const BMix a, int ntok) {
+    return q.submit([&](sycl::handler & cgh) {
+    sycl::local_accessor<float, 1> red(RPG * 13, cgh);
+    cgh.parallel_for(sycl::nd_range<1>((size_t) ntok * a.nq * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
         const int g = (int) it.get_group(0), l = (int) it.get_local_id(0);
         const int j = g % a.nq;
         const size_t to = (size_t) (g / a.nq) * D;
@@ -354,8 +360,8 @@ sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
         } else {
             for (int k = 0; k < PER; ++k) c[k] = 0.0f;
         }
-        const int n = a.ns + (a.cur ? 1 : 0);
-        float sc[13];
+        const int n = NS + (a.cur ? 1 : 0);
+        float sc[NS + 1];
         float mx = 0.0f;
         if (n == 1) {
             sc[0] = 0.0f;
@@ -363,18 +369,30 @@ sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
             mx = -INFINITY;
             const float * qr = a.qw + (size_t) j * D;
             const float inv = 1.0f / sycl::sqrt((float) D);
-            for (int s = 0; s < n; ++s) {
+            float qv[PER];
+            for (int k = 0; k < PER; ++k) qv[k] = qr[l + k * WG];
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
                 float acc = 0.0f;
-                for (int k = 0; k < PER; ++k) {
-                    const int i = l + k * WG;
-                    acc += (s < a.ns ? (float) a.st[s][to + i] : c[k]) * qr[i];
-                }
-                sc[s] = sycl::reduce_over_group(grp, acc, sycl::plus<float>()) * inv;
+                for (int k = 0; k < PER; ++k) acc += (s < NS ? (float) a.st[s][to + l + k * WG] : c[k]) * qv[k];
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) red[sgid * 13 + s] = acc;
+            }
+            sycl::group_barrier(grp);
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
+                float v = 0.0f;
+                for (int g2 = 0; g2 < RPG; ++g2) v += red[g2 * 13 + s];
+                sc[s] = v * inv;
                 mx = sycl::fmax(mx, sc[s]);
             }
         }
         float sum = 0.0f;
-        for (int s = 0; s < n; ++s) {
+#pragma unroll
+        for (int s = 0; s < NS + 1; ++s) {
+            if (s >= n) break;
             sc[s] = sycl::exp(sc[s] - mx);
             sum += sc[s];
         }
@@ -384,7 +402,11 @@ sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
         for (int k = 0; k < PER; ++k) {
             const int i = l + k * WG;
             float acc = 0.0f;
-            for (int s = 0; s < n; ++s) acc += sc[s] * (s < a.ns ? (float) a.st[s][to + i] : c[k]);
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
+                acc += sc[s] * (s < NS ? (float) a.st[s][to + i] : c[k]);
+            }
             o[k] = acc / sum;
             ss += o[k] * o[k];
         }
@@ -401,6 +423,25 @@ sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
             }
         }
     });
+    });
+}
+
+sycl::event k_bmix(sycl::queue & q, const BMix a, int ntok) {
+    switch (a.ns) {
+        case 0: return k_bmix_n<0>(q, a, ntok);
+        case 1: return k_bmix_n<1>(q, a, ntok);
+        case 2: return k_bmix_n<2>(q, a, ntok);
+        case 3: return k_bmix_n<3>(q, a, ntok);
+        case 4: return k_bmix_n<4>(q, a, ntok);
+        case 5: return k_bmix_n<5>(q, a, ntok);
+        case 6: return k_bmix_n<6>(q, a, ntok);
+        case 7: return k_bmix_n<7>(q, a, ntok);
+        case 8: return k_bmix_n<8>(q, a, ntok);
+        case 9: return k_bmix_n<9>(q, a, ntok);
+        case 10: return k_bmix_n<10>(q, a, ntok);
+        case 11: return k_bmix_n<11>(q, a, ntok);
+        default: return k_bmix_n<12>(q, a, ntok);
+    }
 }
 
 // Weighted RMS norm of up to 3 token-major arrays.
@@ -1790,13 +1831,19 @@ void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const 
                                              wsl, D, sycl::half(0.0f), gu + (size_t) o[e] * 2 * nff, 2 * nff));
     }
     const float beta = h.situ_beta, lb = h.situ_lb;
-    P("b_situ", q_.parallel_for(sycl::range<2>(np, nff), [=](sycl::id<2> id) {
-        const int s = (int) id[0], i = (int) id[1];
+    using H8 = sycl::vec<sycl::half, 8>;
+    P("b_situ", q_.parallel_for(sycl::range<2>(np, nff / 8), [=](sycl::id<2> id) {  // 8 values a work-item: 16-byte accesses
+        const int s = (int) id[0], i = (int) id[1] * 8;
         const int ex = ids[pairs[s]];
         const float ug = gs ? iK : 1.0f, od = ds ? ds[ex] * K : 1.0f;
-        const float gg = (float) gu[(size_t) s * 2 * nff + i] * ug, uu = (float) gu[(size_t) s * 2 * nff + nff + i] * ug;
-        const float a = beta * sycl::tanh(gg / beta) * sigmoidf(gg);
-        act[(size_t) s * nff + i] = (sycl::half) (a * (lb > 0.0f ? lb * sycl::tanh(uu / lb) : uu) * od);
+        const H8 g8 = *(const H8 *) (gu + (size_t) s * 2 * nff + i), u8 = *(const H8 *) (gu + (size_t) s * 2 * nff + nff + i);
+        H8 o8;
+        for (int k = 0; k < 8; ++k) {
+            const float gg = (float) g8[k] * ug, uu = (float) u8[k] * ug;
+            const float a = beta * sycl::tanh(gg / beta) * sigmoidf(gg);
+            o8[k] = (sycl::half) (a * (lb > 0.0f ? lb * sycl::tanh(uu / lb) : uu) * od);
+        }
+        *(H8 *) (act + (size_t) s * nff + i) = o8;
     }));
     for (int e = 0; e < ne; ++e) {
         const int m = o[e + 1] - o[e];

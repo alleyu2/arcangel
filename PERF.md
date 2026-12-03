@@ -5,6 +5,19 @@ oneAPI 2026.0, Unsloth UD-Q2_K_XL. Run-to-run noise is about ±10% on short runs
 >= 2k prompt tokens and repeat before trusting a difference. Correctness gate for every change:
 `test-forward MODEL ref/p1 prefill` (and `graph` for decode) must report MATCH with KL in the 0.001-0.002 range.
 
+Development build (kernel work): a JIT build with a shared `inkcore`, one device image per kernel and a persistent
+kernel cache rebuilds in ~50 s after a change to one source (~85 s after a shared header) and compiles the changed
+kernels on first use in seconds; the release (AOT, static) build takes ~17 min for three test programs, because each
+executable re-ran the whole device compile. Same results and speed as the AOT build (test-forward KL identical,
+decode 11.97 ms/token). Release numbers still come from the AOT build.
+
+```
+cmake -S . -B build-dev -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DINK_MKL=ON \
+      -DINK_AOT=OFF -DINK_CORE_SHARED=ON -DCMAKE_CXX_FLAGS="-fsycl-device-code-split=per_kernel"
+ninja -C build-dev -j4 bench-decode test-forward test-verify
+export SYCL_CACHE_PERSISTENT=1 SYCL_CACHE_DIR=$HOME/.cache/arcangel-dev-jit
+```
+
 ## Where things stand (2026-12-01, Arc B580)
 
 Through the server, temperature 1, 96k context, 4-bit KV. "Default" is the full-VRAM setup as installed: copy
@@ -193,7 +206,7 @@ Replaying proposals on one 512-token greedy coding completion indicated that thi
 | `k_down8` decode kernel | no gain (left in) |
 | Decode down, float activations, flattened 4 experts per sub-group | slower than k_down8 |
 | Decode down q8 split over 2/4 sub-groups per row, or 2 units in flight per lane | slower |
-| Staging codebook tables in SLM (`INK_STAGE=1`) | no difference |
+| Staging codebook tables in SLM (`INK_STAGE=1`) | no difference, but it never applied to the R formats (fixed 2026-12-03: gate-up -5-15%) |
 | Multi-row dense matrix-vector (Q8_0R/Q6_KR, generic step decoder or specialised) | slower or equal: dense rows are ~365 GB/s already |
 | Prompt chunk 1024 at 64k (8-bit KV) | +7% but did not fit before the buffer pool (fits at 96k with 4-bit KV now) |
 | Decode attention: 512 / 1024 keys per work-group (several keys per thread) | slower at every depth |
@@ -207,6 +220,18 @@ Replaying proposals on one 512-token greedy coding completion indicated that thi
 | Decode gate-up work-group 64 / 128 / 512 threads (256 default) | no change |
 | Speculative decoding on the prompt path (`verify`, kept, off) | 115-150 ms per verify of 1-16 tokens (7-9 decode steps): every expert's weights are decoded; needs small-batch expert kernels |
 | llama.cpp SYCL backend, Strata 0.2.19/0.2.20, arcint | slower than llama.cpp Vulkan or cannot run the formats |
+| Prefill attention 64-key tiles (KT=64) | 1,757 against 2,158 tok/s: local memory per work-group |
+| Prefill attention: XMX operands loaded straight from global memory | 1,850 tok/s |
+| Decode gate-up: row-group interleaved layout (one 16-byte load per lane step) | -10% to +12% by format, no net gain |
+| Decode gate-up: nibble-packed 32-bit codebook, sign masks from a local-memory table, all 8 sign bits spread at once | slower or equal |
+| Decode gate-up: columns split over 3 sub-groups (atomics) | slower |
+| Q8_0R dense rows on DP4A | proj 1.59 -> 1.54, wo 0.90 -> 0.87, but the quantise kernels cost more (opt-in: `INK_MVQ8` bit 3) |
+| Q6_KR proj on DP4A | 0.75 against 0.70 ms on the float path (opt-in, bit 3) |
+| BF16 rows (sinks, conv projections) merged into the dense projection launch | 12.47 against 12.09 ms: the 2-byte BF16 rows finish last |
+| wo with two sub-groups per row | within noise |
+| Router matvec + top-k in one launch (last work-group does the top-k) | 0.73 against 0.55 ms |
+| Top-k by rank counting over local memory | slower than the work-group reductions; one sub-group is faster |
+| Decode attention softmax with sub-group reductions (kept) | -2% attention only |
 
 ## Decode expert kernels: compute-bound, not memory-bound (2026-11-24, unitrace EU stall sampling)
 
@@ -591,6 +616,60 @@ Selectable: `--kv-bits 8` (int8) or `4` (default in the service, 96k context); l
 int8 with one f16 scale per 32 values (q8_0-style), every slot. Accuracy vs llama.cpp unchanged (KL within
 noise of the f16 cache); decode at 30k improved 38 -> 41 tok/s (half the bytes per key). 64k fits; 32k with an
 f16 cache was the limit before. f16 source backup: `src.bak-f16kv/`.
+
+## Prompt GEMMs on oneMKL, decode DP4A and small-kernel fixes (2026-12-03, B580)
+
+UD-Q2_K_XL on one Arc B580. Prefill: `bench-prefill MODEL 8192` with `INK_DQ=64 INK_DQE=1 INK_CHUNK=c`; decode:
+`bench-decode MODEL 64 1024 graph [START]`. Correctness: `test-forward ref/p1 graph` MATCH (KL 0.0003-0.0026) and
+`prefill-logits` + `tools/logits_kl.py` against the old path (same top token on every row).
+
+**Prefill, 8k prompt: 974 -> 2,476 tok/s** (experimental `-DINK_MKL=ON` build, off by default):
+
+| | chunks of 2048 | chunks of 4096 |
+|---|---|---|
+| before (chunks of 1024, own XMX kernels) | 974 | |
+| oneMKL hgemm on fp16 scratch (weights unpacked per GEMM, experts one at a time) | 2,056 | 2,331 |
+| + K/V window unpacked once per chunk for attention | **2,158** | **2,476** |
+
+- Expert fp16 scratch overflowed: raw 2-bit products reach ~1e5 (fp16 max 65,504) and gave all-NaN logits, which a
+  speed benchmark does not notice. Inputs are now pre-scaled by expert scale x 256 and divided out after the GEMMs.
+- Prompt attention unpacked each cached key once per 16-query block (~65x a key); one fp16 pre-pack per chunk in the
+  matrix-unit layout: attention 842 -> 625 ms per 8k prompt (`INK_KVP=0` goes back).
+- At 4096 the expert unpack is write-bandwidth bound.
+
+**Decode: 69.7 -> 84 tok/s** (14.34 -> 11.9-12.0 ms/token at short context; 78.7 tok/s at 8k). Speculative checks of
+8 tokens 41 -> 28.8 ms (2.8 -> 2.35 decode steps).
+
+| Change | Effect (ms per token unless noted) |
+|---|---|
+| int8 dot products as `__spirv_SDotKHR` (`INK_SPV_DOT`, needs `-spirv-ext=+SPV_KHR_integer_dot_product`) | gate-up 3.10 -> 2.37, Q2_0 down 0.68 -> 0.37, NVFP4 down 1.04 -> 0.88; bit-identical |
+| codebook staged in local memory for gate-up (`grid64()` now knows the R formats) | ~1 tok/s |
+| LM head on DP4A by default (`INK_MVQ8` bit 2) | 0.99 -> 0.60 (435 GB/s) |
+| depth mix with a compile-time state count | three mixes 0.90 -> 0.59 |
+| MXFP4 (blk.20 down) converted exactly to NVFP4R at load | 0.23 -> ~0.035 |
+| IQ3_XXS dense rows (blk.20-22 attn_q) on DP4A | 0.23 -> 0.14 |
+| fused: FFN input int8 copy in mix / norm, down activations in the gate-up epilogue, attention sinks in qkv_post (`INK_FUSE=0`) | ~0.08 |
+
+What made the difference, and the traps:
+
+- **`sycl::ext::oneapi::dot_acc(int32, int32, int32)` is byte-wise C++.** IGC recognises the dp4a but adds four byte
+  moves per operand: 128 of the gate-up loop's 277 moves. The SPIR-V builtin keeps the operands packed (62 -> 27
+  instructions in a 4-dot test). Every DP4A kernel (decode, checks, drafter) uses the one `dp4a` helper.
+- **`INK_STAGE` never worked for decode**: `grid64()` listed the GGUF formats, not the repacked R ones the kernels
+  use, so nothing was staged; the "no difference" row below measured nothing. With it fixed, local-memory codebooks
+  help gate-up 5-15% (but cost IQ1_S's 16 KB per work-group in some kernels; they now allocate it only when staging).
+- **Decode gate-up is ALU-bound, not lookup- or memory-bound.** Microbenchmark (8 experts x 2304 rows, random
+  weights): the same loads without arithmetic run at 430-450 GB/s; without the codebook lookups only 15-25% faster.
+  After the dot fix, sign-mask building is ~60% of the remaining instructions.
+- **Runtime-indexed register arrays go to scratch**: `k_mix` with `sc[13]` indexed by a runtime count took 8-12 us a
+  call against 4-6 with the count as a template parameter.
+- Profile-mode times of small kernels are distorted (events, no graph): a fused router looked 0.18 ms slower there and
+  attention chunk sizes looked very different while graph time did not move. Decide on graph-mode wall time,
+  alternating A/B runs in one session (the card drifts ~1.5% over hours of tests).
+- Kernel launches are cheap in a graph (0.7-1.1 us for a tiny kernel); the small per-visit kernels cost 3-8 us each
+  from chains of dependent loads and reductions inside them.
+- Attention at 8k (graph mode, `INK_ATT_DBG`): scores 0.52 ms and P.V 0.62 ms a token, 0.54 ms even at position 0:
+  mostly a fixed chain per visit, not bandwidth (the next target).
 
 ## Decode cost of the allocated context (2026-12-02)
 

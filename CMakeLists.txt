@@ -25,7 +25,15 @@ if(INK_AOT)
   list(APPEND INK_SYCL_FLAGS -fsycl-targets=${_ink_targets})
 endif()
 
-add_library(inkcore STATIC
+# Development: inkcore as a shared library, so the GPU code is compiled once per change instead of once per
+# executable that links it (each test / bench program re-ran the whole device compile with the static library).
+option(INK_CORE_SHARED "Build inkcore as a shared library (faster rebuilds for development)" OFF)
+if(INK_CORE_SHARED)
+  set(_ink_core_kind SHARED)
+else()
+  set(_ink_core_kind STATIC)
+endif()
+add_library(inkcore ${_ink_core_kind}
   src/gguf_file.cpp
   src/device.cpp
   src/model.cpp
