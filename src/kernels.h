@@ -16,6 +16,10 @@
 #include "model.h"
 #include "quant.h"
 
+#if defined(__SYCL_DEVICE_ONLY__) && defined(INK_SPV_DOT)
+extern SYCL_EXTERNAL int32_t __spirv_SDotKHR(int32_t a, int32_t b, int32_t format);  // SPV_KHR_integer_dot_product
+#endif
+
 namespace ink {
 
 // ---------------------------------------------------------------------------------------------------
@@ -92,10 +96,10 @@ template <class F> void dispatch_type(uint32_t t, F && f) {
 
 // 64-bit words of codebook a format needs in local memory (1 = none)
 template <uint32_t T> constexpr int grid64() {
-    if constexpr (T == q::IQ2_XXS) return 256;
-    else if constexpr (T == q::IQ2_XS) return 512;
-    else if constexpr (T == q::IQ2_S) return 1024;
-    else if constexpr (T == q::IQ1_S) return 2048;
+    if constexpr (T == q::IQ2_XXS || T == q::IQ2_XXSR) return 256;
+    else if constexpr (T == q::IQ2_XS || T == q::IQ2_XSR) return 512;
+    else if constexpr (T == q::IQ2_S || T == q::IQ2_SR) return 1024;
+    else if constexpr (T == q::IQ1_S || T == q::IQ1_SR) return 2048;
     else if constexpr (T == q::IQ3_XXS) return 128;  // 256 x uint32
     else return 1;
 }
@@ -111,13 +115,14 @@ template <uint32_t T> inline q::Tabs stage(const sycl::nd_item<1> & it, uint64_t
             for (int i = l; i < 256; i += n) g32[i] = tables::iq3xxs_grid[i];
             tb.iq3xxs = g32;
         } else {
-            const uint64_t * src = T == q::IQ2_XXS ? tables::iq2xxs_grid : T == q::IQ2_XS ? tables::iq2xs_grid
-                                 : T == q::IQ2_S   ? tables::iq2s_grid
-                                                   : tables::iq1s_grid;
+            // (the repacked R formats use the same codebooks)
+            constexpr bool xxs = T == q::IQ2_XXS || T == q::IQ2_XXSR, xs = T == q::IQ2_XS || T == q::IQ2_XSR,
+                           s2 = T == q::IQ2_S || T == q::IQ2_SR;
+            const uint64_t * src = xxs ? tables::iq2xxs_grid : xs ? tables::iq2xs_grid : s2 ? tables::iq2s_grid : tables::iq1s_grid;
             for (int i = l; i < grid64<T>(); i += n) g[i] = src[i];
-            if constexpr (T == q::IQ2_XXS) tb.iq2xxs = g;
-            else if constexpr (T == q::IQ2_XS) tb.iq2xs = g;
-            else if constexpr (T == q::IQ2_S) tb.iq2s = g;
+            if constexpr (xxs) tb.iq2xxs = g;
+            else if constexpr (xs) tb.iq2xs = g;
+            else if constexpr (s2) tb.iq2s = g;
             else tb.iq1s = g;
         }
         if constexpr (uses_ksigns<T>()) {
@@ -760,6 +765,10 @@ struct BJobs {
 template <uint32_t T> constexpr bool has_q8() {
     return T == q::IQ2_SR || T == q::IQ2_XXSR || T == q::IQ2_XSR || T == q::IQ1_SR || T == q::NVFP4R || T == q::Q4_KR || T == q::Q5_KR;
 }
+// Dense rows with an int8-activation (DP4A) matrix-vector path, and the column multiple it needs (0: none)
+inline constexpr int dense_q8_unit(uint32_t t) {
+    return t == q::Q4_KR ? 64 : t == q::Q6_KR || t == q::Q8_0R ? 32 : t == q::IQ3_XXS ? 256 : 0;
+}
 template <uint32_t T> constexpr bool has_down_q8() { return T == q::NVFP4R || T == q::Q2_0R || T == q::Q5_0R; }
 
 // 4 bits -> 4 bytes of 0xFF where the bit is set
@@ -786,8 +795,10 @@ inline int32_t signed4(uint32_t g, uint32_t m) { return (int32_t) ((g ^ m) + (m 
 inline float h2f_bits(uint16_t b) { return (float) sycl::bit_cast<sycl::half>(b); }
 
 inline int32_t dp4a(int32_t a, int32_t b, int32_t c) {
-#ifdef __SYCL_DEVICE_ONLY__
-    return sycl::ext::oneapi::dot_acc(a, b, c);
+#if defined(__SYCL_DEVICE_ONLY__) && defined(INK_SPV_DOT)
+    return ::__spirv_SDotKHR(a, b, 0) + c;  // format 0: packed 4 x 8-bit; one dp4a, operands stay packed
+#elif defined(__SYCL_DEVICE_ONLY__)
+    return sycl::ext::oneapi::dot_acc(a, b, c);  // byte-wise: IGC adds 4 byte moves per operand
 #else
     for (int i = 0; i < 4; ++i) c += (int32_t) (int8_t) ((uint32_t) a >> (8 * i)) * (int32_t) (int8_t) ((uint32_t) b >> (8 * i));
     return c;

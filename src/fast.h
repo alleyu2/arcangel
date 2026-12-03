@@ -134,6 +134,13 @@ public:
     // keys per attention work-group on sliding-window layers (64, 128 or 256; A/B switch, set before the first step)
     int swa_chunk = 64;  // measured best at 30k context (SWA attention 3.8 -> 1.7 ms vs 256)
     bool stage_tabs = false;  // measured: no gain on the B580 (the cache already serves the tables)
+    // codebook in local memory for the expert gate-up kernels (decode and checks); env INK_STAGE_GU=0 turns it off.
+    // (stage_tabs above was measured while grid64() did not know the repacked R formats, i.e. staged nothing.)
+    bool stage_gu = true;
+    // fused small steps (env INK_FUSE=0 goes back): the int8 copy of the FFN input in the kernel that writes it, the
+    // down kernel's int8 activations in the gate-up epilogue, the attention sinks in qkv_post. (Tried: the router
+    // matvec and top-k in one launch, the last work-group doing the top-k: 0.73 against 0.55 ms a token.)
+    bool fuse_ = true;
 
     // Called after each visit with "l_out-<slot>" and "ffn_ids-<visit>" (the n_used int32 expert ids; only without the graph).
     std::function<void(const std::string & name, const float * dev, int64_t n)> hook;
@@ -198,7 +205,10 @@ private:
     int8_t * mq_ = nullptr;           // the dense projections' / wo's / head's inputs quantised to int8 (DP4A), 5 slots
     float * mqd_ = nullptr, * mqs_ = nullptr;
     int mq_stride_ = 0;               // values per slot (>= D: wo reads n_head * head_dim)
-    int mv8_ = 3;  // dense Q4_KR / Q6_KR on DP4A (bit 0 proj, 1 wo, 2 head; default 3 since head:Q6_KR is read-bound; INK_MVQ8 overrides)
+    // dense rows on DP4A: bit 0 proj, 1 wo, 2 head (Q4_KR / IQ3_XXS; Q6_KR / Q8_0R only with bit 3: on the B580 their
+    // float path is as fast and needs no quantised input, 12.60 against 12.66 ms/token); INK_MVQ8 overrides
+    int mv8_ = 7;
+    int dense_q8_on(uint32_t ktype) const;  // the DP4A unit for a dense type under mv8_, 0 = float path
     int8_t * aq_ = nullptr;           // the experts' activations quantised to int8 (DP4A down)
     float * aqd_ = nullptr, * aqs_ = nullptr;
     float * fqd_ = nullptr, * fqs_ = nullptr;

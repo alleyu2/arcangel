@@ -127,6 +127,20 @@ inline float unit_q8x(const RowRef rr, int ib, const sycl::int4 x0, const sycl::
         const float dmin = h2f_bits((uint16_t) (dd >> 16));
         const int32_t isum = q5_q8_isum(wp, qh, x0, x1);
         return d * (float) (sm & 0xFFu) * xdb * (float) isum - dmin * (float) (sm >> 8) * xsb;
+    } else if constexpr (T == q::IQ3_XXS) {
+        // raw 98-byte blocks: d, 64 grid indices, 8 x (signs, scale) words; a grid entry is 4 values of a 32-bit word
+        const uint8_t * b = rr.p + (size_t) (ib / 8) * 98;
+        const int c = ib % 8;
+        const uint8_t * qs = b + 2 + 8 * c;
+        const uint32_t a = q::rd32(b + 2 + 64 + 4 * c);
+        int32_t isum = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t signs = q::ksign8((a >> (7 * l)) & 127);
+            const int32_t xa = l < 2 ? x0[2 * l] : x1[2 * l - 4], xb = l < 2 ? x0[2 * l + 1] : x1[2 * l - 3];
+            isum = dp4a(signed4(tb.iq3xxs[qs[2 * l]], byte_mask4(signs & 0xF)), xa, isum);
+            isum = dp4a(signed4(tb.iq3xxs[qs[2 * l + 1]], byte_mask4(signs >> 4)), xb, isum);
+        }
+        return xdb * q::f16(b) * (0.5f + (float) (a >> 28)) * 0.5f * (float) isum;
     } else if constexpr (T == q::Q6_KR) {
         // int8 values, one int8 scale per 16 values, d per 256: two dp4a groups a 32-value block
         const sycl::int4 * wv = (const sycl::int4 *) (rr.p + 32 * ib);
@@ -177,6 +191,18 @@ inline float lane_dot_q8(const RowRef rr, int cols, const int8_t * xq, const flo
                    dx1 * (d * (float) sm[2] * (float) ih - dmin * (float) sm[3] * (float) sh);
         }
         return acc;
+    } else if constexpr (T == q::Q8_0R) {
+        // int8 x int8: lanes take consecutive 16-byte halves of the 32-value blocks, so every load instruction is
+        // one contiguous 256-byte run of the row (as for Q4_KR above)
+        float acc = 0.0f;
+        for (int s = lane; s < cols / 16; s += SG) {
+            const sycl::int4 wv = *(const sycl::int4 *) (rr.p + 16 * s);
+            const sycl::int4 xv = *(const sycl::int4 *) (xq + 16 * s);
+            int32_t is = 0;
+            for (int k = 0; k < 4; ++k) is = dp4a(wv[k], xv[k], is);
+            acc += h2f_bits(*(const uint16_t *) (rr.a + (s / 2) * 2)) * xd[s / 2] * (float) is;
+        }
+        return acc;
     } else {
         float acc = 0.0f;
         for (int ib = lane; ib < cols / 32; ib += SG) acc += unit_q8<T>(rr, ib, xq, xd, xsum, tb);
@@ -203,11 +229,44 @@ struct MixArgs {
     float * outn[4] = {};
     float * push = nullptr;  // store the normalised cur here
     float eps = 1e-6f;
+    int8_t * q8 = nullptr;  // also an int8 copy of out[0] (quant_strided), for the expert gate-up
+    float * q8d = nullptr, * q8s = nullptr;
 };
 
-sycl::event k_mix(sycl::queue & q, const MixArgs a) {
+// int8 copy (q8_1 style: per-32 scale and float sum, as k_quant_x) of a D-vector a work-group holds with element
+// l + k * WG in thread l: the 32 values of a block sit in two neighbouring sub-groups, so the block's max and sum go
+// through local memory once (red: RPG * PER * 2 floats). Every work-item of the group must call it.
+inline void quant_strided(const sycl::nd_item<1> & it, const float (&v)[PER], int8_t * xq, float * xd, float * xs, float * red) {
+    const auto sg = it.get_sub_group();
+    const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0], l = (int) it.get_local_id(0);
+    for (int k = 0; k < PER; ++k) {
+        const float am = sycl::reduce_over_group(sg, sycl::fabs(v[k]), sycl::maximum<float>());
+        const float su = sycl::reduce_over_group(sg, v[k], sycl::plus<float>());
+        if (lane == 0) {
+            red[(sgid * PER + k) * 2] = am;
+            red[(sgid * PER + k) * 2 + 1] = su;
+        }
+    }
+    sycl::group_barrier(it.get_group());
+    const int p0 = sgid & ~1, p1 = p0 + 1;
+    for (int k = 0; k < PER; ++k) {
+        const float am = sycl::fmax(red[(p0 * PER + k) * 2], red[(p1 * PER + k) * 2]);
+        const float d = am / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        const int i = l + k * WG;
+        xq[i] = (int8_t) sycl::round(v[k] * id);
+        if (lane == 0 && !(sgid & 1)) {
+            xd[i / 32] = d;
+            xs[i / 32] = red[(p0 * PER + k) * 2 + 1] + red[(p1 * PER + k) * 2 + 1];
+        }
+    }
+}
+
+// NS: the number of stored states, a compile-time constant so the score / weight arrays stay in registers and the
+// loops unroll (a runtime count put them in scratch memory: 8-12 us a call against 4-6, ~100 calls a token)
+template <int NS> sycl::event k_mix_n(sycl::queue & q, const MixArgs a) {
     return q.submit([&](sycl::handler & cgh) {
     sycl::local_accessor<float, 1> red(RPG * 13, cgh);
+    sycl::local_accessor<float, 1> qred(a.q8 ? RPG * PER * 2 : 1, cgh);
     cgh.parallel_for(sycl::nd_range<1>((size_t) a.nq * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
@@ -228,8 +287,8 @@ sycl::event k_mix(sycl::queue & q, const MixArgs a) {
         } else {
             for (int k = 0; k < PER; ++k) c[k] = 0.0f;
         }
-        const int n = a.ns + (a.cur ? 1 : 0);
-        float sc[13];
+        const int n = NS + (a.cur ? 1 : 0);
+        float sc[NS + 1];
         float mx = 0.0f;
         if (n == 1) {
             sc[0] = 0.0f;
@@ -241,14 +300,18 @@ sycl::event k_mix(sycl::queue & q, const MixArgs a) {
             // work-group reductions in a row; the kernel runs on 1-3 work-groups, so it is all latency)
             float qv[PER];
             for (int k = 0; k < PER; ++k) qv[k] = qr[l + k * WG];
-            for (int s = 0; s < n; ++s) {
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
                 float acc = 0.0f;
-                for (int k = 0; k < PER; ++k) acc += (s < a.ns ? a.st[s][l + k * WG] : c[k]) * qv[k];
+                for (int k = 0; k < PER; ++k) acc += (s < NS ? a.st[s][l + k * WG] : c[k]) * qv[k];
                 acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                 if (lane == 0) red[sgid * 13 + s] = acc;
             }
             sycl::group_barrier(grp);
-            for (int s = 0; s < n; ++s) {
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
                 float v = 0.0f;
                 for (int g2 = 0; g2 < RPG; ++g2) v += red[g2 * 13 + s];
                 sc[s] = v * inv;
@@ -256,7 +319,9 @@ sycl::event k_mix(sycl::queue & q, const MixArgs a) {
             }
         }
         float sum = 0.0f;
-        for (int s = 0; s < n; ++s) {
+#pragma unroll
+        for (int s = 0; s < NS + 1; ++s) {
+            if (s >= n) break;
             sc[s] = sycl::exp(sc[s] - mx);
             sum += sc[s];
         }
@@ -266,7 +331,11 @@ sycl::event k_mix(sycl::queue & q, const MixArgs a) {
         for (int k = 0; k < PER; ++k) {
             const int i = l + k * WG;
             float acc = 0.0f;
-            for (int s = 0; s < n; ++s) acc += sc[s] * (s < a.ns ? a.st[s][i] : c[k]);
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
+                acc += sc[s] * (s < NS ? a.st[s][i] : c[k]);
+            }
             o[k] = acc / sum;
             ss += o[k] * o[k];
         }
@@ -279,11 +348,31 @@ sycl::event k_mix(sycl::queue & q, const MixArgs a) {
             const float r = a.normw[j] ? 1.0f / sycl::sqrt(ss / D + a.eps) : 1.0f;
             for (int k = 0; k < PER; ++k) {
                 const int i = l + k * WG;
-                a.out[j][i] = o[k] * r * (a.normw[j] ? a.normw[j][i] : 1.0f);
+                o[k] = o[k] * r * (a.normw[j] ? a.normw[j][i] : 1.0f);
+                a.out[j][i] = o[k];
             }
+            if (a.q8 && j == 0) quant_strided(it, o, a.q8, a.q8d, a.q8s, &qred[0]);
         }
     });
     });
+}
+
+sycl::event k_mix(sycl::queue & q, const MixArgs a) {
+    switch (a.ns) {
+        case 0: return k_mix_n<0>(q, a);
+        case 1: return k_mix_n<1>(q, a);
+        case 2: return k_mix_n<2>(q, a);
+        case 3: return k_mix_n<3>(q, a);
+        case 4: return k_mix_n<4>(q, a);
+        case 5: return k_mix_n<5>(q, a);
+        case 6: return k_mix_n<6>(q, a);
+        case 7: return k_mix_n<7>(q, a);
+        case 8: return k_mix_n<8>(q, a);
+        case 9: return k_mix_n<9>(q, a);
+        case 10: return k_mix_n<10>(q, a);
+        case 11: return k_mix_n<11>(q, a);
+        default: return k_mix_n<12>(q, a);
+    }
 }
 
 // Matrix-vector jobs of one format in one launch; one sub-group per output row.
@@ -291,7 +380,7 @@ template <uint32_t T, bool STAGE>
 sycl::event k_mv(sycl::queue & q, const MvJob * jobs, int njobs, int total_rows) {
     const size_t groups = (size_t) (total_rows + RPG - 1) / RPG;
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint64_t, 1> gl(grid64<T>(), cgh);
+        sycl::local_accessor<uint64_t, 1> gl(STAGE ? grid64<T>() : 1, cgh);
         sycl::local_accessor<uint8_t, 1> ksl(128, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             q::Tabs tb;
@@ -391,46 +480,79 @@ struct NormArgs {
     float * y[3] = {};
     int n = 0;
     float eps = 1e-6f;
+    int8_t * q8 = nullptr;  // also an int8 copy of y[0] (quant_strided)
+    float * q8d = nullptr, * q8s = nullptr;
 };
 
 sycl::event k_norm(sycl::queue & q, const NormArgs a) {
-    return q.parallel_for(sycl::nd_range<1>((size_t) a.n * WG, WG), [=](sycl::nd_item<1> it) {
-        const int j = (int) it.get_group(0), l = (int) it.get_local_id(0);
-        float v[PER];
-        float ss = 0.0f;
-        for (int k = 0; k < PER; ++k) {
-            v[k] = a.x[j][l + k * WG];
-            ss += v[k] * v[k];
-        }
-        ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
-        const float r = 1.0f / sycl::sqrt(ss / D + a.eps);
-        for (int k = 0; k < PER; ++k) a.y[j][l + k * WG] = v[k] * r * a.w[j][l + k * WG];
+    return q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> qred(a.q8 ? RPG * PER * 2 : 1, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) a.n * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const int j = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            float v[PER];
+            float ss = 0.0f;
+            for (int k = 0; k < PER; ++k) {
+                v[k] = a.x[j][l + k * WG];
+                ss += v[k] * v[k];
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float r = 1.0f / sycl::sqrt(ss / D + a.eps);
+            for (int k = 0; k < PER; ++k) {
+                v[k] = v[k] * r * a.w[j][l + k * WG];
+                a.y[j][l + k * WG] = v[k];
+            }
+            if (a.q8 && j == 0) quant_strided(it, v, a.q8, a.q8d, a.q8s, &qred[0]);
+        });
     });
 }
 
 // Router second half: sigmoid, top-k by probability + selection bias, normalised and scaled weights.
-sycl::event k_topk(sycl::queue & q, const float * logits, const float * pb, int ne, int nu, float ws, int32_t * ids, float * wts) {
-    // one work-item per expert; nu rounds of (max, lowest index at the max) over the work-group
-    return q.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
-        const auto grp = it.get_group();
-        const int t = (int) it.get_local_id(0);
-        const float p = t < ne ? sigmoidf(logits[t]) : 0.0f;
-        float sel = t < ne ? p + (pb ? pb[t] : 0.0f) : -INFINITY;
-        int rank = -1;
-        float sum = 0.0f;
-        for (int k = 0; k < nu; ++k) {
-            const float m = sycl::reduce_over_group(grp, sel, sycl::maximum<float>());
-            const int idx = sycl::reduce_over_group(grp, sel == m ? t : 1 << 30, sycl::minimum<int>());
-            if (t == idx) {
-                rank = k;
-                sel = -INFINITY;
+// top-k of the router by probability + selection bias, the weights normalised and scaled, in one sub-group of 16
+// lanes holding experts lane, lane + 16, ... (ne <= 256): nu rounds of sub-group max / lowest index, no barriers
+inline void topk_sg(const sycl::sub_group & sg, const float * logits, const float * pb, int ne, int nu, float ws, int32_t * ids, float * wts) {
+    const int lane = (int) sg.get_local_id()[0];
+    float sel[16], pv[16];
+#pragma unroll
+    for (int v = 0; v < 16; ++v) {
+        const int e = lane + SG * v;
+        pv[v] = e < ne ? sigmoidf(logits[e]) : 0.0f;
+        sel[v] = e < ne ? pv[v] + (pb ? pb[e] : 0.0f) : -INFINITY;
+    }
+    float sum = 0.0f, mine = 0.0f;
+    int mine_id = 0;
+    for (int k = 0; k < nu; ++k) {
+        float m = sel[0];
+#pragma unroll
+        for (int v = 1; v < 16; ++v) m = sycl::fmax(m, sel[v]);
+        m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+        int idx = 1 << 30;
+#pragma unroll
+        for (int v = 15; v >= 0; --v)
+            if (sel[v] == m) idx = lane + SG * v;
+        idx = sycl::reduce_over_group(sg, idx, sycl::minimum<int>());
+        float pk = 0.0f;
+#pragma unroll
+        for (int v = 0; v < 16; ++v)
+            if (lane + SG * v == idx) {
+                pk = pv[v];
+                sel[v] = -INFINITY;
             }
-            sum += sycl::reduce_over_group(grp, t == idx ? p : 0.0f, sycl::plus<float>());
+        pk = sycl::select_from_group(sg, pk, idx % SG);
+        sum += pk;
+        if (lane == k) {
+            mine = pk;
+            mine_id = idx;
         }
-        if (rank >= 0) {
-            ids[rank] = t;
-            wts[rank] = p / (sum + 1e-20f) * ws;
-        }
+    }
+    if (lane < nu) {
+        ids[lane] = mine_id;
+        wts[lane] = mine / (sum + 1e-20f) * ws;
+    }
+}
+
+sycl::event k_topk(sycl::queue & q, const float * logits, const float * pb, int ne, int nu, float ws, int32_t * ids, float * wts) {
+    return q.parallel_for(sycl::nd_range<1>(SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        topk_sg(it.get_sub_group(), logits, pb, ne, nu, ws, ids, wts);
     });
 }
 
@@ -465,11 +587,16 @@ struct GateUpArgs {
     const int32_t * ids;
     float * act;
     float beta, lb;
+    // k_gate_up_r only: also the int8 activations for the down kernel (k_quant_act's layout; perm for Q2_0R).
+    // Needs whole work-groups of one expert: nff / GR a multiple of RPG (checked by the caller).
+    int8_t * aq = nullptr;
+    float * aqd = nullptr, * aqs = nullptr;
+    bool perm = false;
 };
 
 template <uint32_t T, bool STAGE> sycl::event k_gate_up(sycl::queue & q, const GateUpArgs a) {
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint64_t, 1> gl(grid64<T>(), cgh);
+        sycl::local_accessor<uint64_t, 1> gl(STAGE ? grid64<T>() : 1, cgh);
         sycl::local_accessor<uint8_t, 1> ksl(128, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) a.nu * a.nff / RPG * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             q::Tabs tb;
@@ -521,6 +648,7 @@ template <uint32_t T, bool STAGE = false> sycl::event k_gate_up_r(sycl::queue & 
     return q.submit([&](sycl::handler & cgh) {
     sycl::local_accessor<uint64_t, 1> gl(STAGE ? grid64<T>() : 1, cgh);
     sycl::local_accessor<uint8_t, 1> ksl(STAGE ? 128 : 1, cgh);
+    sycl::local_accessor<float, 1> sact(a.aq ? RPG * GR : 1, cgh);
     cgh.parallel_for(sycl::nd_range<1>((nsg + RPG - 1) / RPG * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         q::Tabs tb;
         if constexpr (STAGE) tb = stage<T>(it, &gl[0], &ksl[0]);  // codebook in local memory: not evicted by the weights
@@ -546,11 +674,33 @@ template <uint32_t T, bool STAGE = false> sycl::event k_gate_up_r(sycl::queue & 
         for (int r = 0; r < GR; ++r)
             for (int off = 4; off > 0; off /= 2) acc[r] += sycl::permute_group_by_xor(sg, acc[r], off);
         const float s = a.scale ? a.scale[e] : 1.0f;
+        const int sgid = (int) sg.get_group_id()[0];
         for (int r = 0; r < GR; ++r) {
             const float gg = sycl::select_from_group(sg, acc[r], 0) * s, uu = sycl::select_from_group(sg, acc[r], 8) * s;
             if (lane == r) {
                 const float g = a.beta * sycl::tanh(gg / a.beta) * sigmoidf(gg);
-                a.act[(size_t) k * a.nff + i0 + r] = g * (a.lb > 0.0f ? a.lb * sycl::tanh(uu / a.lb) : uu);
+                const float v = g * (a.lb > 0.0f ? a.lb * sycl::tanh(uu / a.lb) : uu);
+                a.act[(size_t) k * a.nff + i0 + r] = v;
+                if (a.aq) sact[sgid * GR + r] = v;
+            }
+        }
+        if (a.aq) {  // the group's RPG * GR outputs (one expert, consecutive rows) -> int8 blocks of 32, as k_quant_act
+            sycl::group_barrier(it.get_group());
+            if (sgid < RPG * GR / 32) {
+                const int b = (int) (((size_t) k * a.nff + (i0 - sgid * GR)) / 32) + sgid;  // i0 - sgid * GR: the group's first row
+                const float v0 = sact[32 * sgid + 2 * lane], v1 = sact[32 * sgid + 2 * lane + 1];
+                const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+                const int q0 = (int) sycl::round(v0 * id), q1 = (int) sycl::round(v1 * id);
+                const int qs = sycl::reduce_over_group(sg, q0 + q1, sycl::plus<int>());
+                const bool perm = a.perm;
+                auto pos = [&](int v) { return perm ? (v / 16) * 16 + (v % 4) * 4 + (v % 16) / 4 : v; };
+                a.aq[32 * b + pos(2 * lane)] = (int8_t) q0;
+                a.aq[32 * b + pos(2 * lane + 1)] = (int8_t) q1;
+                if (lane == 0) {
+                    a.aqd[b] = d;
+                    a.aqs[b] = (float) qs;
+                }
             }
         }
     });
@@ -580,7 +730,7 @@ struct ProjConvArgs {
 
 template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const ProjConvArgs a) {
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint64_t, 1> gl(grid64<T>(), cgh);
+        sycl::local_accessor<uint64_t, 1> gl(STAGE ? grid64<T>() : 1, cgh);
         sycl::local_accessor<uint8_t, 1> ksl(128, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) D / RPG * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             q::Tabs tb;
@@ -590,7 +740,7 @@ template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const
             const int lane = (int) sg.get_local_id()[0];
             float y = 0.0f;
             if (a.nu == 0) {
-                if constexpr (T == q::Q4_KR || T == q::Q6_KR) {
+                if constexpr (dense_q8_unit(T) > 0) {
                     y = a.xq ? lane_dot_q8<T>(row_of(a.w, (size_t) i), a.cols, a.xq, a.xd, a.xs, lane, tb)
                              : lane_dot<T>(row_of(a.w, (size_t) i), a.cols, a.x, a.x, a.cols, lane, tb);
                 } else {
@@ -626,7 +776,7 @@ template <uint32_t T, bool STAGE> sycl::event k_proj_conv(sycl::queue & q, const
 // summed in local memory, then the convolution and the residual as in k_proj_conv.
 template <uint32_t T, bool STAGE> sycl::event k_down8(sycl::queue & q, const ProjConvArgs a) {
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint64_t, 1> gl(grid64<T>(), cgh);
+        sycl::local_accessor<uint64_t, 1> gl(STAGE ? grid64<T>() : 1, cgh);
         sycl::local_accessor<uint8_t, 1> ksl(128, cgh);
         sycl::local_accessor<float, 1> part(RPG, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) D / 2 * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -891,6 +1041,8 @@ MvJob * FastEngine::jobs(const std::vector<MvJob> & js) {
     return d;
 }
 
+int FastEngine::dense_q8_on(uint32_t t) const { return (t == q::Q6_KR || t == q::Q8_0R) && !(mv8_ & 8) ? 0 : dense_q8_unit(t); }
+
 std::vector<MvGroup> FastEngine::plan_mv(const std::vector<MvJob> & js) {
     std::vector<MvGroup> plan;
     std::vector<uint32_t> order;
@@ -905,7 +1057,7 @@ std::vector<MvGroup> FastEngine::plan_mv(const std::vector<MvJob> & js) {
             rows += j.rows;
             g.push_back(j);
         }
-        const int unit = t == q::Q4_KR ? 64 : t == q::Q6_KR ? 32 : 0;  // the unit the DP4A dense kernel reads
+        const int unit = dense_q8_unit(t);  // the unit the DP4A dense kernel reads
         bool q8 = unit > 0;
         for (const MvJob & j : g) q8 = q8 && j.xq && j.split >= j.cols && j.cols % unit == 0;
         plan.push_back({t, jobs(g), (int) g.size(), rows, q8});
@@ -945,7 +1097,7 @@ void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) 
         const char * label = profile ? tlabel(label0, g.type) : label0;
         dispatch_type(g.type, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
-            if constexpr (T == q::Q4_KR || T == q::Q6_KR) {
+            if constexpr (dense_q8_unit(T) > 0) {
                 if (g.q8) {
                     P(label, k_mv_q8<T>(q_, g.jobs, g.n, g.rows));
                     return;
@@ -1087,6 +1239,8 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
 
     if (const char * e = getenv("INK_DOWNQ8")) down_q8 = std::string(e) != "0";
     if (const char * e = getenv("INK_GUR")) gate_up_r = std::string(e) != "0";
+    if (const char * e = getenv("INK_STAGE_GU")) stage_gu = std::string(e) != "0";
+    if (const char * e = getenv("INK_FUSE")) fuse_ = std::string(e) != "0";
     // expert offloading: offloaded layers in a format the CPU kernels read get their experts computed on the CPU
     // during decode (ARCANGEL_CPU_EXPERTS=0: the GPU reads them over PCIe instead, as the prompt path does)
     cpu_layer_.assign(h.n_layer, false);
@@ -1377,9 +1531,13 @@ void FastEngine::visit(const Visit & v) {
         ctl_plan = plan_mv(js);
         ffn_ctl_plan = plan_mv({job(lw->down[3], fn_, msgn_ + 3 * (size_t) D, D, g_ + 3 * 64)});
     }
-    std::vector<MvJob> pj = {job(L.wq, nin[0], nin[0], 1 << 30, Q),    job(L.wk, nin[1], nin[1], 1 << 30, K),
-                             job(L.wv, nin[2], nin[2], 1 << 30, V),    job(L.rel, nin[0], nin[0], 1 << 30, R),
-                             job(L.sink_proj, nin[0], nin[0], 1 << 30, sink), job(L.gate, nin[0], nin[0], 1 << 30, gate)};
+    // the attention sinks (one BF16 row per head) are dotted in qkv_post's Q-head work-groups (step 5) instead of a
+    // BF16 group of their own: that launch cost ~5 us a visit for 24 rows
+    const bool sink_fused = fuse_ && L.sink_proj.ktype == q::BF16 && L.sink_proj.ne[0] == D && (int) L.sink_proj.ne[1] == nh;
+    std::vector<MvJob> pj = {job(L.wq, nin[0], nin[0], 1 << 30, Q), job(L.wk, nin[1], nin[1], 1 << 30, K),
+                             job(L.wv, nin[2], nin[2], 1 << 30, V), job(L.rel, nin[0], nin[0], 1 << 30, R),
+                             job(L.gate, nin[0], nin[0], 1 << 30, gate)};
+    if (!sink_fused) pj.push_back(job(L.sink_proj, nin[0], nin[0], 1 << 30, sink));
     if (!swa) {
         pj.push_back(job(L.k_conv_proj, nin[1], nin[1], 1 << 30, kdyn));
         pj.push_back(job(L.v_conv_proj, nin[2], nin[2], 1 << 30, vdyn));
@@ -1387,7 +1545,7 @@ void FastEngine::visit(const Visit & v) {
     // int8 copies of the projection inputs (DP4A dense path): slot per nin vector, quantised before step 4
     if (mv8_ & 1) {
         for (MvJob & j : pj) {
-            const int unit = j.type == q::Q4_KR ? 64 : j.type == q::Q6_KR ? 32 : 0;
+            const int unit = dense_q8_on(j.type);
             const int slot = j.x == nin[0] ? 0 : j.x == nin[1] ? 1 : j.x == nin[2] ? 2 : -1;
             if (unit == 0 || slot < 0 || j.split < j.cols || j.cols != D || j.cols % unit != 0) continue;
             j.xq = mq_ + (size_t) slot * mq_stride_;
@@ -1483,6 +1641,10 @@ void FastEngine::visit(const Visit & v) {
     // 5: Q/K/V/R post-processing and the cache write
     {
         const float * qclip = L.q_clip.f32(), * rclip = L.rel_clip.f32(), * kconv = L.k_conv.f32(), * vconv = L.v_conv.f32();
+        const uint8_t * skw = sink_fused ? L.sink_proj.p : nullptr;
+        const size_t skrb = L.sink_proj.row_bytes;
+        const float * skx = nin[0];
+        float * sko = sink;
         float * hist = hist_[v.slot];
         int8_t * kc = kc_[v.slot], * vc = vc_[v.slot];
         sycl::half * ks = ks_[v.slot], * vs = vs_[v.slot];
@@ -1501,6 +1663,13 @@ void FastEngine::visit(const Visit & v) {
             const int pos = *posp;
             const float tau = full ? 1.0f + alpha * sycl::log(sycl::fmax(1.0f, (float) (pos + 1) / floor_)) : 1.0f;
             if (g < nh) {  // Q head: scale, clip, log-position scale
+                if (skw) {  // this head's attention sink: its BF16 row . the attention input
+                    const uint16_t * wr = (const uint16_t *) (skw + (size_t) g * skrb);
+                    float acc = 0.0f;
+                    for (int c = t; c < D; c += HD) acc += sycl::bit_cast<float>((uint32_t) wr[c] << 16) * skx[c];
+                    acc = sycl::reduce_over_group(grp, acc, sycl::plus<float>());
+                    if (t == 0) sko[g] = acc;
+                }
                 const int i = g * HD + t;
                 float x = Q[i] * qclip[i];
                 const float ss = sycl::reduce_over_group(grp, x * x, sycl::plus<float>());
@@ -1576,6 +1745,7 @@ void FastEngine::visit(const Visit & v) {
             sycl::local_accessor<sycl::float4, 1> vpart(share_v ? 8 * 3 * HD / 4 : 1, cgh);
             sycl::local_accessor<int32_t, 1> sq8(4 * HD / 4, cgh);  // the queries as int8 (4 per word), see below
             sycl::local_accessor<float, 1> sqd(4 * HD / 32, cgh), sqs(4 * HD / 32, cgh);
+            sycl::local_accessor<float, 1> smx(4 * (AWG / SG), cgh), ssm(4 * (AWG / SG), cgh);  // softmax partials
             cgh.parallel_for(sycl::nd_range<1>((size_t) nkv * nc * AWG, AWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
                 const auto grp = it.get_group();
                 const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
@@ -1664,21 +1834,41 @@ void FastEngine::visit(const Visit & v) {
                         }
                     }
                 }
+                // softmax over the chunk for each query head: sub-group max / sum, one exchange through local memory
+                // for the maxima; the sums ride on the barrier before P . V (was 2 x ratio work-group reductions)
+                constexpr int NSGA = AWG / SG;
                 float m[4], l[4];
-                for (int j = 0; j < ratio; ++j) {
-                    float mx = -INFINITY;
-                    for (int q4 = 0; q4 < KPT; ++q4) mx = sycl::fmax(mx, sc[q4][j]);
-                    m[j] = sycl::reduce_over_group(grp, mx, sycl::maximum<float>());
-                    float ps = 0.0f;
-                    for (int q4 = 0; q4 < KPT; ++q4) {
-                        const int kl = t + q4 * AWG;
-                        const float pr = valid[q4] ? sycl::exp(sc[q4][j] - m[j]) : 0.0f;
-                        ps += pr;
-                        if (kl < ch) sp[j * FCH + kl] = pr;
+                {
+                    const auto sgs = it.get_sub_group();
+                    const int sgid = (int) sgs.get_group_id()[0], lane = (int) sgs.get_local_id()[0];
+                    for (int j = 0; j < ratio; ++j) {
+                        float mx = -INFINITY;
+                        for (int q4 = 0; q4 < KPT; ++q4) mx = sycl::fmax(mx, sc[q4][j]);
+                        mx = sycl::reduce_over_group(sgs, mx, sycl::maximum<float>());
+                        if (lane == 0) smx[sgid * 4 + j] = mx;
                     }
-                    l[j] = sycl::reduce_over_group(grp, ps, sycl::plus<float>());
+                    sycl::group_barrier(grp);
+                    for (int j = 0; j < ratio; ++j) {
+                        float mx = smx[j];
+                        for (int s2 = 1; s2 < NSGA; ++s2) mx = sycl::fmax(mx, smx[s2 * 4 + j]);
+                        m[j] = mx;
+                        float ps = 0.0f;
+                        for (int q4 = 0; q4 < KPT; ++q4) {
+                            const int kl = t + q4 * AWG;
+                            const float pr = valid[q4] ? sycl::exp(sc[q4][j] - m[j]) : 0.0f;
+                            ps += pr;
+                            if (kl < ch) sp[j * FCH + kl] = pr;
+                        }
+                        ps = sycl::reduce_over_group(sgs, ps, sycl::plus<float>());
+                        if (lane == 0) ssm[sgid * 4 + j] = ps;
+                    }
                 }
                 sycl::group_barrier(grp);
+                for (int j = 0; j < ratio; ++j) {
+                    float ls = 0.0f;
+                    for (int s2 = 0; s2 < NSGA; ++s2) ls += ssm[s2 * 4 + j];
+                    l[j] = ls;
+                }
                 if constexpr (AWG == 256) {
                     if (share_v) {
                         // Each sub-group owns 64 output columns for one of eight key stripes.
@@ -1839,7 +2029,7 @@ void FastEngine::visit(const Visit & v) {
         a.part = link_ ? xbuf_ : nullptr;
         a.part2 = xpart2();
         if (mv8_ & 2) {
-            const int unit = L.wo.ktype == q::Q4_KR ? 64 : L.wo.ktype == q::Q6_KR ? 32 : 0;
+            const int unit = dense_q8_on(L.wo.ktype);
             if (unit > 0 && a.cols % unit == 0 && a.cols <= mq_stride_) {
                 int8_t * xq = mq_ + (size_t) 4 * mq_stride_;
                 float * xd = mqd_ + (size_t) 4 * (mq_stride_ / 32), * xs = mqs_ + (size_t) 4 * (mq_stride_ / 32);
@@ -1856,7 +2046,11 @@ void FastEngine::visit(const Visit & v) {
         if (link_) xconv_res("x_wo", a.conv, a.hist, xa_, xb_, a.drop);
     }
 
-    // 10: FFN input: depth mix (blocks + this visit's new block), loop control, norm
+    // 10: FFN input: depth mix (blocks + this visit's new block), loop control, norm. The kernel that writes f_ also
+    // writes its int8 copy for the expert gate-up (no quant_x launch)
+    bool gu_q8 = false;
+    dispatch_type(L.gate_up.ktype, [&](auto tag) { gu_q8 = has_q8<decltype(tag)::value>(); });
+    const bool fq_fused = fuse_ && gu_q8 && !(cpu_ && cpu_layer_[v.ip]);
     {
         MixArgs a;
         for (size_t s = 0; s < v.blocks.size(); ++s) a.st[s] = store(v.blocks[s]);
@@ -1872,6 +2066,11 @@ void FastEngine::visit(const Visit & v) {
         } else {
             a.out[0] = f_;
             a.normw[0] = L.ffn_norm.f32();
+            if (fq_fused) {
+                a.q8 = fq_;
+                a.q8d = fqd_;
+                a.q8s = fqs_;
+            }
         }
         P("ffn_mix", k_mix(q_, a));
         if (loop) {
@@ -1892,6 +2091,11 @@ void FastEngine::visit(const Visit & v) {
             n.x[0] = ctl_;
             n.w[0] = L.ffn_norm.f32();
             n.y[0] = f_;
+            if (fq_fused) {
+                n.q8 = fq_;
+                n.q8d = fqd_;
+                n.q8s = fqs_;
+            }
             P("ffn_ctl", k_norm(q_, n));
         }
     }
@@ -1952,19 +2156,33 @@ void FastEngine::visit(const Visit & v) {
         return;
     }
 
-    // 12a: gate-up of the chosen experts with SITU
+    // 12a: gate-up of the chosen experts with SITU (and, fused, the int8 activations the down kernel reads)
+    bool act_q8_done = false;
     {
-        bool q8 = false;
-        dispatch_type(L.gate_up.ktype, [&](auto tag) { q8 = has_q8<decltype(tag)::value>(); });
-        if (q8) P("quant_x", k_quant_x(q_, f_, D, fq_, fqd_, fqs_));
+        const bool q8 = gu_q8;
+        if (q8 && !fq_fused) P("quant_x", k_quant_x(q_, f_, D, fq_, fqd_, fqs_));
         GateUpArgs a{wref(L.gate_up), fq_, fqd_, fqs_, (int) L.gate_up.ne[0], (int) L.gate_up.ne[1], h.n_ff, h.n_used, f_,
                      L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, ids_, act_, h.situ_beta, h.situ_lb};
+        bool dq8 = false, perm = false;
+        dispatch_type(L.down.ktype, [&](auto tag) {
+            constexpr uint32_t T = decltype(tag)::value;
+            dq8 = has_down_q8<T>();
+            perm = T == q::Q2_0R;
+        });
+        dq8 = dq8 && down_q8 && L.down.ne[0] % 32 == 0 && h.n_used * L.down.ne[0] <= 8 * h.n_ff && L.down.ne[0] == h.n_ff;
+        if (fuse_ && dq8 && q8 && gate_up_r && h.n_ff % INK_GUR == 0 && (h.n_ff / INK_GUR) % RPG == 0 && (RPG * INK_GUR) % 32 == 0) {
+            a.aq = aq_;
+            a.aqd = aqd_;
+            a.aqs = aqs_;
+            a.perm = perm;
+            act_q8_done = true;
+        }
         dispatch_type(L.gate_up.ktype, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             const char * lab = profile ? tlabel("gate_up", T) : "gate_up";
             if constexpr (has_q8<T>()) {
                 if (gate_up_r && a.nff % INK_GUR == 0) {
-                    P(lab, stage_tabs ? k_gate_up_r<T, true>(q_, a) : k_gate_up_r<T, false>(q_, a));
+                    P(lab, stage_tabs || stage_gu ? k_gate_up_r<T, true>(q_, a) : k_gate_up_r<T, false>(q_, a));
                     return;
                 }
             }
@@ -1993,7 +2211,7 @@ void FastEngine::visit(const Visit & v) {
             const char * lab = profile ? tlabel("down", T) : "down";
             if constexpr (has_down_q8<T>()) {
                 if (down_q8 && a.cols % 32 == 0 && a.nu * a.cols <= 8 * h.n_ff) {
-                    P("quant_act", k_quant_act(q_, act_, a.nu * a.cols, T == q::Q2_0R, aq_, aqd_, aqs_));
+                    if (!act_q8_done) P("quant_act", k_quant_act(q_, act_, a.nu * a.cols, T == q::Q2_0R, aq_, aqd_, aqs_));
                     P(lab, k_down_q8<T>(q_, DownQ8Args{a, aq_, aqd_, aqs_}));
                     return;
                 }
@@ -2059,7 +2277,7 @@ void FastEngine::record() {
     const W & o = m_.output;
     if (!o.ok()) return;  // tensor parallel: the LM head is on shard 0
     MvJob hjob{wref(o), o.ktype, (int) o.ne[0], (int) o.ne[1], 0, 1 << 30, f_, f_, logits_dev_, h.softcap};
-    if ((mv8_ & 4) && (o.ktype == q::Q4_KR || o.ktype == q::Q6_KR)) {  // slot 3 of the int8 activation buffers
+    if ((mv8_ & 4) && dense_q8_on(o.ktype) > 0) {  // slot 3 of the int8 activation buffers
         hjob.xq = mq_ + (size_t) 3 * mq_stride_;
         hjob.xd = mqd_ + (size_t) 3 * (mq_stride_ / 32);
         hjob.xs = mqs_ + (size_t) 3 * (mq_stride_ / 32);

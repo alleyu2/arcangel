@@ -666,8 +666,9 @@ struct VMixArgs {
     float eps = 1e-6f;
 };
 
-template <int VB>
-sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
+// NS (stored states) at compile time, as k_mix_n in fast.cpp: the score arrays stay in registers
+template <int VB, int NS>
+sycl::event k_vmix_n(sycl::queue & q, const VMixArgs a) {
     return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(RPG * 13, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) VB * a.nq * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
@@ -691,8 +692,8 @@ sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
             } else {
                 for (int k = 0; k < PER; ++k) c[k] = 0.0f;
             }
-            const int n = a.ns + (a.cur ? 1 : 0);
-            float sc[13], mx = 0.0f;
+            const int n = NS + (a.cur ? 1 : 0);
+            float sc[NS + 1], mx = 0.0f;
             if (n == 1) {
                 sc[0] = 0.0f;
             } else {
@@ -701,14 +702,18 @@ sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
                 const float inv = 1.0f / sycl::sqrt((float) D);
                 float qv[PER];
                 for (int k = 0; k < PER; ++k) qv[k] = qr[l + k * WG];
-                for (int s = 0; s < n; ++s) {
+#pragma unroll
+                for (int s = 0; s < NS + 1; ++s) {
+                    if (s >= n) break;
                     float acc = 0.0f;
-                    for (int k = 0; k < PER; ++k) acc += (s < a.ns ? a.st[s][toff + l + k * WG] : c[k]) * qv[k];
+                    for (int k = 0; k < PER; ++k) acc += (s < NS ? a.st[s][toff + l + k * WG] : c[k]) * qv[k];
                     acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                     if (lane == 0) red[sgid * 13 + s] = acc;
                 }
                 sycl::group_barrier(grp);
-                for (int s = 0; s < n; ++s) {
+#pragma unroll
+                for (int s = 0; s < NS + 1; ++s) {
+                    if (s >= n) break;
                     float v = 0.0f;
                     for (int g2 = 0; g2 < RPG; ++g2) v += red[g2 * 13 + s];
                     sc[s] = v * inv;
@@ -716,7 +721,9 @@ sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
                 }
             }
             float sum = 0.0f;
-            for (int s = 0; s < n; ++s) {
+#pragma unroll
+            for (int s = 0; s < NS + 1; ++s) {
+                if (s >= n) break;
                 sc[s] = sycl::exp(sc[s] - mx);
                 sum += sc[s];
             }
@@ -725,7 +732,11 @@ sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
             for (int k = 0; k < PER; ++k) {
                 const int i = l + k * WG;
                 float acc = 0.0f;
-                for (int s = 0; s < n; ++s) acc += sc[s] * (s < a.ns ? a.st[s][toff + i] : c[k]);
+#pragma unroll
+                for (int s = 0; s < NS + 1; ++s) {
+                    if (s >= n) break;
+                    acc += sc[s] * (s < NS ? a.st[s][toff + i] : c[k]);
+                }
                 o[k] = acc / sum;
                 ss += o[k] * o[k];
             }
@@ -743,6 +754,24 @@ sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
             }
         });
     });
+}
+template <int VB>
+sycl::event k_vmix(sycl::queue & q, const VMixArgs a) {
+    switch (a.ns) {
+        case 0: return k_vmix_n<VB, 0>(q, a);
+        case 1: return k_vmix_n<VB, 1>(q, a);
+        case 2: return k_vmix_n<VB, 2>(q, a);
+        case 3: return k_vmix_n<VB, 3>(q, a);
+        case 4: return k_vmix_n<VB, 4>(q, a);
+        case 5: return k_vmix_n<VB, 5>(q, a);
+        case 6: return k_vmix_n<VB, 6>(q, a);
+        case 7: return k_vmix_n<VB, 7>(q, a);
+        case 8: return k_vmix_n<VB, 8>(q, a);
+        case 9: return k_vmix_n<VB, 9>(q, a);
+        case 10: return k_vmix_n<VB, 10>(q, a);
+        case 11: return k_vmix_n<VB, 11>(q, a);
+        default: return k_vmix_n<VB, 12>(q, a);
+    }
 }
 
 struct VCtlArgs {
@@ -828,26 +857,49 @@ sycl::event k_vembed(sycl::queue & q, const W & e, const int32_t * vtok, const f
 
 template <int VB>
 sycl::event k_vtopk(sycl::queue & q, const float * logits, const float * pb, int ne, int nu, float ws, int32_t * ids, float * wts) {
-    return q.parallel_for(sycl::nd_range<1>((size_t) VB * 256, 256), [=](sycl::nd_item<1> it) {
-        const auto grp = it.get_group();
-        const int tok = (int) it.get_group(0), e = (int) it.get_local_id(0);
-        const float p = e < ne ? sigmoidf(logits[(size_t) tok * 256 + e]) : 0.0f;
-        float sel = e < ne ? p + (pb ? pb[e] : 0.0f) : -INFINITY;
-        int rank = -1;
-        float sum = 0.0f;
-        for (int k = 0; k < nu; ++k) {
-            const float m = sycl::reduce_over_group(grp, sel, sycl::maximum<float>());
-            const int idx = sycl::reduce_over_group(grp, sel == m ? e : 1 << 30, sycl::minimum<int>());
-            if (e == idx) {
-                rank = k;
-                sel = -INFINITY;
+    // one sub-group of 16 lanes, each holding experts lane, lane + 16, ... (ne <= 256): nu rounds of sub-group max /
+    // lowest index, no barriers or local memory (nu rounds of 3 work-group reductions took ~6 us)
+    return q.parallel_for(sycl::nd_range<1>((size_t) VB * SG, SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_id()[0];
+            const size_t tok = it.get_group(0);
+            float sel[16], pv[16];
+#pragma unroll
+            for (int v = 0; v < 16; ++v) {
+                const int e = lane + SG * v;
+                pv[v] = e < ne ? sigmoidf(logits[(size_t) tok * 256 + e]) : 0.0f;
+                sel[v] = e < ne ? pv[v] + (pb ? pb[e] : 0.0f) : -INFINITY;
             }
-            sum += sycl::reduce_over_group(grp, e == idx ? p : 0.0f, sycl::plus<float>());
-        }
-        if (rank >= 0) {
-            ids[(size_t) tok * nu + rank] = e;
-            wts[(size_t) tok * nu + rank] = p / (sum + 1e-20f) * ws;
-        }
+            float sum = 0.0f, mine = 0.0f;
+            int mine_id = 0;
+            for (int k = 0; k < nu; ++k) {
+                float m = sel[0];
+#pragma unroll
+                for (int v = 1; v < 16; ++v) m = sycl::fmax(m, sel[v]);
+                m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                int idx = 1 << 30;
+#pragma unroll
+                for (int v = 15; v >= 0; --v)
+                    if (sel[v] == m) idx = lane + SG * v;
+                idx = sycl::reduce_over_group(sg, idx, sycl::minimum<int>());
+                float pk = 0.0f;
+#pragma unroll
+                for (int v = 0; v < 16; ++v)
+                    if (lane + SG * v == idx) {
+                        pk = pv[v];
+                        sel[v] = -INFINITY;
+                    }
+                pk = sycl::select_from_group(sg, pk, idx % SG);
+                sum += pk;
+                if (lane == k) {
+                    mine = pk;
+                    mine_id = idx;
+                }
+            }
+            if (lane < nu) {
+                ids[(size_t) tok * nu + lane] = mine_id;
+                wts[(size_t) tok * nu + lane] = mine / (sum + 1e-20f) * ws;
+            }
     });
 }
 
@@ -2190,7 +2242,7 @@ void FastEngine::vvisit(const Visit & v) {
             constexpr uint32_t T = decltype(tag)::value;
             if constexpr (has_vq8<T>()) {
                 if (gate_up_r && ga.nff % INK_VGUR == 0) {
-                    P("v_gate_up", stage_tabs ? k_vgate_up_r<T, VB, true>(q_, ga) : k_vgate_up_r<T, VB, false>(q_, ga));
+                    P("v_gate_up", stage_tabs || stage_gu ? k_vgate_up_r<T, VB, true>(q_, ga) : k_vgate_up_r<T, VB, false>(q_, ga));
                     return;
                 }
             }

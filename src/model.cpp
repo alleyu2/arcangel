@@ -98,6 +98,43 @@ W load_impl(sycl::queue & q, const GgufTensor * t, const std::string & name, boo
             }
         });
     }
+    // MXFP4 -> NVFP4R, exactly: the same E2M1 codes, and every E8M0 scale 2^k with k in [-10, 7] is a UE4M3 value
+    // (UE4M3 here is halved like E8M0 -> e8m0_half). Two 32-value blocks make one 64-value NVFP4 block (scale per
+    // 16: each MXFP4 scale twice). Every NVFP4R kernel then serves it (decode was the generic float path: 49 GB/s).
+    auto mx_ok = [&] {
+        if (t->type != q::MXFP4 || cols % 64 != 0) return false;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t b = 0; b < n32; ++b) {
+                const int k = (int) t->data[(size_t) r * w.row_bytes + b * 17] - 128;
+                if (k < -10 || k > 7) return false;
+            }
+        return true;
+    };
+    if (repack && mx_ok()) {
+        auto ue4m3_pow2 = [](int k) -> uint8_t {  // 2^k: normal (e = k + 8, m = 0) or subnormal m * 2^-10
+            return k >= -7 ? (uint8_t) ((k + 8) << 3) : (uint8_t) (1 << (k + 10));
+        };
+        return planes(q::NVFP4R, cols / 2, cols / 16, 0, [&](const uint8_t * src, uint8_t * v, uint8_t * a, uint8_t *) {
+            for (int64_t b = 0; b < n64; ++b) {
+                for (int h = 0; h < 2; ++h) {  // MXFP4 block 2b + h = NVFP4 sub-blocks 2h, 2h + 1
+                    const uint8_t * mb = src + (2 * b + h) * 17;
+                    const uint8_t sc = ue4m3_pow2((int) mb[0] - 128);
+                    uint8_t code[32];
+                    for (int j = 0; j < 16; ++j) {
+                        code[j] = mb[1 + j] & 0x0F;
+                        code[j + 16] = mb[1 + j] >> 4;
+                    }
+                    for (int j = 0; j < 32; ++j)
+                        if (code[j] == 0x08) code[j] = 0;  // negative zero -> zero (fp4x8 relies on it)
+                    for (int s = 0; s < 2; ++s) {  // NVFP4 sub-block: byte j = value j | value j + 8 << 4
+                        a[b * 4 + 2 * h + s] = sc;
+                        for (int j = 0; j < 8; ++j)
+                            v[b * 32 + (2 * h + s) * 8 + j] = (uint8_t) (code[16 * s + j] | (code[16 * s + j + 8] << 4));
+                    }
+                }
+            }
+        });
+    }
     if (repack && t->type == q::Q2_0 && cols % 64 == 0) {
         return planes(q::Q2_0R, cols / 4, n64 * 2, 0, [&](const uint8_t * src, uint8_t * v, uint8_t * a, uint8_t *) {
             for (int64_t b = 0; b < n64; ++b) {
