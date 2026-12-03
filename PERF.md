@@ -41,6 +41,9 @@ Arc Pro B70 (a user's report, issue #13, UD-Q4_K_XL, 8-bit KV, nightly 2026-12-0
 83.4 on short prose, 1,220 tok/s prompt (512k); two cards (tensor parallel, experimental) 154.8 / 93.0 / 1,680, the
 same at 1M. See [Two cards](#two-cards-tensor-parallel-2026-11-30--12-01).
 
+Speculative decoding since this table (greedy, not the same conditions): edits ~265 tok/s, new code ~160, after an
+87k prompt 73-86. See [Speculative checks and policy](#speculative-checks-and-policy-2026-12-03-b580).
+
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
 
@@ -623,7 +626,7 @@ UD-Q2_K_XL on one Arc B580. Prefill: `bench-prefill MODEL 8192` with `INK_DQ=64 
 `bench-decode MODEL 64 1024 graph [START]`. Correctness: `test-forward ref/p1 graph` MATCH (KL 0.0003-0.0026) and
 `prefill-logits` + `tools/logits_kl.py` against the old path (same top token on every row).
 
-**Prefill, 8k prompt: 974 -> 2,476 tok/s** (experimental `-DINK_MKL=ON` build, off by default):
+**Prefill, 8k prompt: 974 -> 2,476 tok/s** (oneMKL build, now the default when oneMKL is found):
 
 | | chunks of 2048 | chunks of 4096 |
 |---|---|---|
@@ -670,6 +673,62 @@ What made the difference, and the traps:
   from chains of dependent loads and reductions inside them.
 - Attention at 8k (graph mode, `INK_ATT_DBG`): scores 0.52 ms and P.V 0.62 ms a token, 0.54 ms even at position 0:
   mostly a fixed chain per visit, not bandwidth (the next target).
+
+## Speculative checks and policy (2026-12-03, B580)
+
+Aim: double decode with speculative decoding on. UD-Q2_K_XL, 96k context, 4-bit KV. Server at temperature 0
+(`bench/sbench.py`); replays with `bench-spec MODEL TRACE N_PROMPT --mode both --ck 7 --ck-long 15 --dflash2 DIR`,
+which runs the server's loop in C++ on recorded token traces (a greedy trace keeps a draft token only if it matches).
+Correctness: `test-forward` MATCH, and checks of 8 / 16 give the step path's argmax on 168/168 and 335/336 tokens
+of a real greedy trace.
+
+| | before | after |
+|---|---|---|
+| server: edit (copy-heavy) | 227 tok/s | 258-268 |
+| server: new code / short prose | 139-154 / 132-141 | 142-161 / 142-144 |
+| server: after an 87k prompt | 63-72 | 73-86 |
+| replay: code / prose | 141 / 131 | ~170 / ~154 |
+| check of 8 at 2k / at 80k | 27.8 / 48.8 ms | 26.3 / 39.0 ms |
+| decode step at 80k | 16.5 ms | 15.4 ms |
+
+| Change | Effect |
+|---|---|
+| DFlash2 check-size policy: cost defaults re-measured (a check of 8 was priced at 53 ms, it costs ~27; a size it never picked was never re-measured), unmeasured sizes scale with the measured step, acceptance per confidence bin learned while serving | code replay 144 -> 173 tok/s (checks of 8 picked half the time instead of never) |
+| 16-token checks on the fast path (were the prompt path: 268 ms for 12 tokens, 24+ failed) | 42 ms a check of 16 (2.64 ms a token vs 3.3 for 8) |
+| copy drafts 7 -> 15 tokens after one kept whole (server, `--ck-long`) | edit replay 233 -> 266 |
+| `k_vattn_x`: a check's full attention on XMX (fp16 K/V tiles, online softmax, next tile's raw K/V prefetched into registers, Q staged in the tile's space) | 80k, check of 8: 22.3 -> 12.4 ms of attention |
+| striped P.V without local float atomics (stripes added in turn, a barrier apart) | 80k, check of 8: 25.8 -> 22.3 ms |
+| sliding-window checks: V rows copied to local memory by the thread scoring the key | check of 4: 1.71 -> 1.29 ms |
+| decode attention, 4-bit cache: each V row read once for the three query heads (16 key stripes, 8 dims a lane) | 80k: 4.6 -> 3.4 ms a step |
+| LM head of checks of 4 / 8 on XMX (lane per row unpacks into an int8 B tile in local memory, activations as A tiles) | check of 8: 1.23 -> 0.80 ms |
+
+Limits found (why 2x did not happen):
+
+- **Plain decode cannot double**: ~2.9 GB of weights a token (the core's 12 layers run three passes: 48 visits) at
+  456 GB/s is a 6.4 ms floor; a step is 12 ms.
+- **A check of 8 has a ~14 ms memory floor** and costs ~26: 3.8x a step's expert bytes (30 distinct experts a visit
+  for 8 consecutive tokens, `route-stats`), dense weights once, ~6 ms of small per-visit kernels. The checks'
+  gate-up runs its base path at ~354 GB/s (~78%); its per-token dot products are 27% of it at 8 tokens.
+- **The drafter has no fine-tuning headroom against the quantized target**: with fixed 7-token drafts DFlash2 is
+  accepted as often against UD-Q4_K_XL as against UD-Q2_K_XL (code 63% / 61%, prose 38% / 41%). With today's
+  acceptance even ideal kernels give ~280 tok/s on code.
+
+Tried and rejected:
+
+- XMX dense matvecs for checks (lane per row): dense jobs have ~10k rows a visit, so ~40 work-groups each walking
+  long rows; slower than the dp4a kernel everywhere (`wo`, check of 4: 0.96 -> 1.55 ms).
+- XMX attention for checks of 2 / 4 (its cost hardly depends on the rows: 12-13 ms at 80k vs 7.3 / 10.0); 64-key
+  tiles (more prefetch registers: 29 ms); 1024-key chunks (no faster, too few work-groups at short context);
+  fewer than 32 query rows per tile gave wrong results for checks of 2-4 (not understood).
+- XMX head for checks of 2 (0.73 vs 0.61 ms) and 16 (3.1 vs 2.4 with 2 rows a sub-group); for DFlash2 drafts it is
+  a wash (2.6-2.7 ms a draft either way).
+- Top-k and expert grouping fused in one work-group: 0.69 vs 0.62 ms a check of 8 (both kernels are latency-bound
+  inside). Capped grid for the checks' gate-up (no gain: the codebook staging was not the cost). The large register
+  file for the JIT (`-ze-opt-large-register-file`): everything slower.
+
+Traps: the dev build JIT-compiles a changed kernel on its first use, inside a timed replay (a 170 tok/s run read
+105); warm up after each rebuild. `bench-spec` needs the server's `INK_RESERVE_MB=330` while the engine plans, or
+the prompt scratch takes the drafter's VRAM (it now sets it itself).
 
 ## Decode cost of the allocated context (2026-12-02)
 
