@@ -1196,6 +1196,11 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         // visit-major groups need the library expert path and one card (tensor parallel exchanges inside a visit)
         const char * vg = getenv("INK_VGROUP") && *getenv("INK_VGROUP") ? getenv("INK_VGROUP") : nullptr;
         int G = (!dqe_ || m.shard.on()) ? 1 : vg ? std::max(1, atoi(vg)) : std::max(1, std::min(8, 8192 / TB_));
+        // offloaded experts: the hot-expert cache takes the VRAM left after this plan and decode leans on it (B580,
+        // UD-Q4_K_XL, 96k: groups of 1 / 2 / 4 -> prompt 1,434 / 1,859 / 2,180 tok/s, cache 11 / 8 / 5 experts a
+        // layer, ~0.5 tok/s of decode each), so groups stay at 2 there
+        const bool offload = std::find(m.offloaded.begin(), m.offloaded.end(), true) != m.offloaded.end();
+        if (offload && !vg) G = std::min(G, 2);
         const DeviceInfo d = describe(q_.get_device());
         const char * rv = getenv("INK_RESERVE_MB");
         const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;

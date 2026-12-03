@@ -37,6 +37,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   starts, so a setup that loads runs every prompt at the same speed and cannot run out of VRAM mid-request. The
   automatic prompt chunk prefers a smaller chunk with oneMKL over a larger one without it; `INK_MEM=1` prints
   the plan. On two cards no visit-major memory is planned (it does not run there).
+- **Offload: prompt reading ~2.8x faster** (B580, UD-Q4_K_XL with the single-pass layers' experts in system RAM,
+  96k context: 8k prompt 653 -> 1,859 tok/s). The offloaded experts now go through the oneMKL path too, read by
+  its unpack kernels straight from system RAM, once per group of two chunks. The hot-expert cache keeps 8 experts a
+  layer instead of 16 (decode ~8% slower); `INK_VGROUP=1` keeps 11 (prompt 1,434 tok/s, decode ~5% slower).
 - **Decode ~20% faster** (B580, UD-Q2_K_XL: 69.7 -> 84 tok/s at short context, 78.7 at 8k) and **speculative
   checks ~30% cheaper** (8 tokens 41 -> 29 ms): int8 dot products now compile to the packed instruction (the SYCL
   helper they used unpacked every operand byte by byte), the codebook tables are staged in local memory for the

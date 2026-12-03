@@ -1403,9 +1403,11 @@ void FastEngine::bexperts(const Visit & v, int n) {
             }
         };
 #ifdef INK_MKL
-        if (dqe_ && n >= 64 && stage_parts(L.gate_up, v.ip) <= 1 && stage_parts(L.down, v.ip) <= 1) {
-            expert_lib(stage(L.gate_up, v.ip), L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, stage(L.down, v.ip),
-                       L.down_s.ok() ? L.down_s.f32() : nullptr, n, bf_, bo_);
+        if (dqe_ && n >= 64) {
+            // offloaded experts are read by the unpack kernels straight from pinned system RAM, each expert once a
+            // visit-major group: no staging (both tensors staged went to the same pool offset, so the down copy
+            // overwrote gate-up), and the hot-expert cache keeps its VRAM
+            expert_lib(L.gate_up, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, L.down, L.down_s.ok() ? L.down_s.f32() : nullptr, n, bf_, bo_);
             if (link_) xchg("bx_down", bo_, (size_t) n * D);
             if (!bv_noconv_) P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
             if (!bv_noconv_) bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
@@ -1810,8 +1812,6 @@ bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
     const int G = vgroup_;
     const Hparams & h = hp_;
     if (G <= 1 || !dqe_ || !use_xmx || tgt_feats_ || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
-    for (int ip = 0; ip < h.n_layer; ++ip)
-        if (stage_parts(m_.layers[ip].gate_up, ip) > 1 || stage_parts(m_.layers[ip].down, ip) > 1) return false;
     const size_t TD = (size_t) TB_ * D;
     const int cap = G * TB_;
     if ((int) gmstate_.size() < G || gmcap_ < cap) return false;  // not planned at start-up
