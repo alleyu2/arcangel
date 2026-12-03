@@ -372,7 +372,11 @@ private:
     double vR_ = getenv("INK_VPCIE_R") ? atof(getenv("INK_VPCIE_R")) : 5.5;  // PCIe expert cost (vpcie_pick)
     void vcut(int kind, int ip, int vb);
     template <int VB> void build_vsegs(int bi);
-    void prebuild_vsegs();  // every check size's segments (tensor parallel: at set_link, one shard at a time)
+    void prebuild_vsegs();  // every check size's segments (tensor parallel: before the first check, one shard at a time)
+    bool vseg_pending_ = false;  // tensor parallel: the check segments are still to be built (prepare_checks)
+  public:
+    void prepare_checks();  // tensor parallel: build the check graph segments now (TpEngine, before the first check)
+  private:
 
     float * tgt_feats_ = nullptr;  // [4][tap_cap_][D] when taps are enabled
     int tap_cap_ = 0;

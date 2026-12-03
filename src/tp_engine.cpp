@@ -227,14 +227,17 @@ const std::vector<float> & TpEngine::prefill(const std::vector<int> & tokens, in
 }
 
 const std::vector<float> & TpEngine::verify(const std::vector<int> & tokens, int pos0) {
+    for (auto & e : eng_) e->prepare_checks();  // first check: its graph segments, one card after the other
     return both([&]() -> const std::vector<float> & { return eng_[0]->verify(tokens, pos0); }, [&] { eng_[1]->verify_only(tokens, pos0); });
 }
 
 std::vector<int32_t> TpEngine::verify_argmax(const std::vector<int> & tokens, int pos0) {
+    for (auto & e : eng_) e->prepare_checks();  // first check: its graph segments, one card after the other
     return both([&] { return eng_[0]->verify_argmax(tokens, pos0); }, [&] { eng_[1]->verify_only(tokens, pos0); });
 }
 
 std::array<int, 2> TpEngine::verify_sample(const std::vector<int> & tokens, int pos0, float temp, uint64_t seed) {
+    for (auto & e : eng_) e->prepare_checks();  // first check: its graph segments, one card after the other
     return both([&] { return eng_[0]->verify_sample(tokens, pos0, temp, seed); }, [&] { eng_[1]->verify_only(tokens, pos0); });
 }
 

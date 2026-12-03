@@ -2592,8 +2592,20 @@ void FastEngine::set_link(TpLink * link, bool use_graph) {
         build_graph();
         xseg_ = !graphs_.empty();
     }
-    if (vuse_graph_ && can_fast_verify(VFAST)) {  // the checks' segments now, one shard after the other (TpEngine)
+    // the checks' segments are built before the first check (prepare_checks, one shard after the other), not here: at
+    // load they and the check buffers took VRAM the drafter loaded next needed (issue #15: no DFlash2 at 192k on two
+    // B580s); now the drafter goes first and the graphs fall back to direct submission if they no longer fit
+    vseg_pending_ = vuse_graph_ && can_fast_verify(VFAST);
+}
+
+void FastEngine::prepare_checks() {
+    if (!vseg_pending_) return;
+    vseg_pending_ = false;
+    try {
         prebuild_vsegs();
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "fast verify: check graphs unavailable (%s), submitting checks directly\n", e.what());
+        vseg_fail_ = true;
     }
 }
 

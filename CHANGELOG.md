@@ -16,6 +16,12 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- Fix: on two cards, DFlash2 no longer fails to load at large contexts (192k on two B580s, issue #15). The
+  speculative checks' command graphs, and the check buffers they need, were built when the engine loaded, before
+  the drafter, in VRAM the start-up planning did not count. They are now built before the first check, after the
+  drafter; if they no longer fit, checks are submitted directly (as `INK_TP_VGRAPH=0` does).
+- Fix: the release image did not build since the int8 dot-product change (the SPIR-V extension flag needs a target
+  per device when the build compiles for several).
 - **Prompt reading ~2.5x faster** (B580, UD-Q2_K_XL, an 8k prompt in `bench-prefill`: ~1,000 -> ~2,500 tok/s; ~2,700
   with more free VRAM). The prompt path's matrix multiplies now go through oneMKL's SYCL BLAS: weights unpacked to
   fp16 and multiplied on the matrix units by the library, experts one at a time. Chunks of 2048 tokens run each
