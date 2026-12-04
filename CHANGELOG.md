@@ -14,6 +14,10 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+Nothing yet since v1.2.0.
+
 ## v1.2.0
 
 Released 2026-12-04.
