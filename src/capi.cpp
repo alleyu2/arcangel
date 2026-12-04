@@ -124,6 +124,8 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) { return ((Handle *) hp)->eng->hp().n_vocab; }
 int ink_chunk(void * hp) { return ((Handle *) hp)->eng->prefill_chunk(); }
+// free device memory now (MiB), the whole card's (other processes included)
+int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_device()).free_bytes >> 20); }
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void *) { return ink::FastEngine::VFAST; }
 
@@ -281,9 +283,10 @@ int ink_dflash2_open(void * hp, const char * dir) {
             h->dflash2_model.reset();
             throw;
         }
-        h->eng->enable_taps([d = h->dflash2.get()](const float * feats, int cap, int n, int pos0, int end) {
-            if (pos0 + n + d->hp().window + 64 > end) d->inject(feats, cap, n, pos0);  // older chunks are outside its window
-        }, h->dflash2->hp().window + 64);
+        const int hz = ink::dflash2_tap_horizon(h->dflash2->hp().window);
+        h->eng->enable_taps([d = h->dflash2.get(), hz](const float * feats, int cap, int n, int pos0, int end) {
+            if (pos0 + n + hz > end) d->inject(feats, cap, n, pos0);  // older chunks are outside its window
+        }, hz);
         for (const auto & [id, snap] : h->snaps)
             if (snap.pos == 0) h->dflash2->save(h->dflash2_snaps[id], 0);
         return (int) (h->dflash2_model->weight_bytes >> 20);

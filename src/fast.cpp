@@ -1025,6 +1025,7 @@ template <typename T> T * FastEngine::dev(size_t n) {
     T * p = sycl::malloc_device<T>(n, q_);
     if (!p) throw std::runtime_error("device allocation failed");
     allocs_.push_back(p);
+    dev_bytes_ += n * sizeof(T);
     return p;
 }
 
@@ -1195,7 +1196,7 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
         mp.kv_bytes += 2ull * len * kvb;
         need += 2ull * len * kvb + (uint64_t) h.conv_channels() * 3 * sizeof(float);
     }
-    need += 64ull << 20;  // decode activations
+    need += 16ull << 20;  // decode activations, logits, job tables (B580, UD-Q2_K_XL: ~7 MB allocated; was allowed 64)
     const size_t TD = (size_t) TB * D;
     const size_t nvec = (size_t) std::max(1, m.schedule.n_vectors);
     const size_t bfloats = TD * (3 + nvec / 2 + 10) + (size_t) TB * (4 * 64 + 256) + (size_t) TB * h.n_used;  // see the pool
@@ -1236,7 +1237,7 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
     PromptScratch & ps = mp.ps;
     ps.maxc = maxc;
     ps.bt = (uint64_t) TB * h.n_head * extent;   // halves
-    ps.kvp = 2ull * h.n_head_kv * HD * kvmax;     // halves
+    ps.kvp = fa2_setting() == 2 ? 0 : 2ull * h.n_head_kv * HD * kvmax;  // halves; the old attention kernel's packed window
 #ifdef INK_MKL
     mp.dq_min = getenv("INK_DQ") ? atoi(getenv("INK_DQ")) : (TB >= 64 ? 64 : 0);
     mp.dqe = getenv("INK_DQE") ? atoi(getenv("INK_DQE")) != 0 : TB >= 64;
@@ -1272,7 +1273,7 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
         mp.ts = true;
     }
     const char * rv = getenv("INK_RESERVE_MB");
-    const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
+    const uint64_t margin = vram_margin_bytes() + ((rv ? (uint64_t) std::max(0, atoi(rv)) : 0) << 20);
     auto fits = [&](uint64_t b) { return !free_bytes || need + b + margin <= free_bytes; };
     if (!vg)
         while (G > 1 && !fits(size(G))) --G;
@@ -1292,10 +1293,16 @@ FastEngine::MemPlan FastEngine::plan_memory(const Model & m, int n_ctx, int TB, 
 // How fast a plan reads prompts, for choosing among chunk sizes (B580, UD-Q2_K_XL, 8k prompt, tok/s): the tokens an
 // expert pass takes (chunk x group) dominate, and at the same tokens the larger chunk wins: 1024 x 8 2,543, 2048 x 4
 // 2,668, 4096 x 2 2,672, 2048 x 3 2,471, 1024 x 3 2,206, 2048 x 1 2,144; without oneMKL ~1,040 whatever the chunk.
+// Expected prompt tokens/s of a plan. With oneMKL, ms a token ~ 0.343 + 24.6 / chunk (dense GEMMs, attention set-up per
+// chunk) + 248.5 / (group x chunk) (expert unpacking per visit-major group), + 0.25 below 512-token chunks: fitted to
+// B580 bench-prefill runs, 8k prompts (1024 x 8: 2,543 tok/s, 2048 x 4: 2,668, 4096 x 2: 2,672, 2048 x 3: 2,471, 2048 x 1:
+// 2,144, 512 x 2: 1,653, 256 x 7: 1,214). Without oneMKL ~1,080 tok/s. (Tokens per expert pass alone, the previous
+// score, preferred 256 x 7 to 512 x 2.)
 double FastEngine::prompt_score(const MemPlan & mp, int TB) {
     if (!mp.fits) return -1.0;
-    if (mp.dq_min <= 0 && !mp.dqe) return TB / 64.0;  // below any plan with oneMKL
-    return (double) mp.ps.G * TB + TB / 2.0;
+    if (mp.dq_min <= 0 && !mp.dqe) return 1000.0 / 0.926 * std::min(1.0, TB / 1024.0);
+    const double ms = 0.343 + 24.6 / TB + 248.5 / ((double) std::max(1, mp.ps.G) * TB) + (TB < 512 ? 0.25 : 0.0);
+    return 1000.0 / ms;
 }
 
 FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph, int prompt_chunk, int kv_bits)
@@ -1413,6 +1420,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bfforget_ = pool + 8 * TD;
     bfctl_ = pool + 9 * TD;
     bo_ = pool + 7 * TD;
+    const size_t dev_pre_scratch = dev_bytes_;
     // the planned prompt scratch, now (see the plan above): the prompt path only ever uses these. The group-dependent
     // part (place_group) waits for the hot-expert cache when it is to share the cache's VRAM (mp.ts).
     {
@@ -1554,6 +1562,10 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             std::fprintf(stderr, "memory: offload prompt scratch in the hot-expert cache's VRAM: %s, visit-major groups of %d chunks\n",
                          ts_on_ ? "yes" : "no", vgroup_);
     }
+    if (getenv("INK_MEM"))
+        std::fprintf(stderr, "memory: allocated %.0f MiB (before the prompt scratch %.0f), planned %.0f without the checks' %.0f; "
+                             "free now %.0f MiB\n", dev_bytes_ / 1048576.0, dev_pre_scratch / 1048576.0,
+                     (mp.need - mp.check_bytes) / 1048576.0, mp.check_bytes / 1048576.0, describe(q_.get_device()).free_bytes / 1048576.0);
     prepare_jobs();
     if (use_graph) build_graph();
 }
@@ -1711,7 +1723,10 @@ void FastEngine::enable_taps(TapCallback prefill_cb, int horizon) {
     tap_cb_ = std::move(prefill_cb);
     tap_horizon_ = horizon;
     if (!tgt_feats_) {
-        tap_cap_ = std::max(TB_, VFAST);
+        // room for the prompt's tail (the tokens past the horizon's chunk boundary: < horizon + a chunk) as one group,
+        // read visit-major with its taps (prefill_vmajor)
+        const int tail = horizon < (1 << 20) ? (horizon + 2 * TB_ - 1) / TB_ : 1;
+        tap_cap_ = std::max({TB_, VFAST, TB_ * std::min(std::max(1, vgroup_), tail)});
         tgt_feats_ = dev<float>((size_t) 4 * tap_cap_ * D);
         q_.wait();
     }

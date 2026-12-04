@@ -99,8 +99,8 @@ class Engine:
         L.ink_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_stash.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         L.ink_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        if dflash2_dir:  # leave room for the drafter (~0.3 GiB) while the engine picks its prompt buffers
-            os.environ["INK_RESERVE_MB"] = "330"
+        if dflash2_dir:  # the drafter's needs while the engine plans (265 MiB of weights, 91 MiB of state, ~57 MiB of the
+            os.environ["INK_RESERVE_MB"] = "420"  # engine's tap buffers); the safety margin is the engine's (vram_margin_bytes)
         self.h = L.ink_open(model.encode(), n_ctx, chunk, kv_bits)
         os.environ.pop("INK_RESERVE_MB", None)
         if not self.h:

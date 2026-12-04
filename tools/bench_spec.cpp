@@ -97,7 +97,7 @@ int main(int argc, char ** argv) {
         sycl::queue q = ink::make_queue(false);
         ink::Model model(q, f, true);
         // as the server: room for the drafter while the engine sizes its prompt buffers
-        if (!std::getenv("INK_RESERVE_MB") && mode != "none" && mode != "copy") setenv("INK_RESERVE_MB", "330", 1);
+        if (!std::getenv("INK_RESERVE_MB") && mode != "none" && mode != "copy") setenv("INK_RESERVE_MB", "420", 1);
         ink::FastEngine eng(q, model, n_ctx, true, 1024, std::getenv("INK_KV") ? std::atoi(std::getenv("INK_KV")) : 4);
         unsetenv("INK_RESERVE_MB");
         std::unique_ptr<ink::Dflash2Model> dm;
@@ -108,9 +108,10 @@ int main(int argc, char ** argv) {
             df = std::make_unique<ink::Dflash2Engine>(q, model, *dm);
             std::printf("dflash2: %.0f MiB of weights, loaded in %.1f s\n", dm->weight_bytes / 1048576.0,
                         std::chrono::duration<double>(clk::now() - t0).count());
-            eng.enable_taps([d = df.get()](const float * feats, int cap, int n, int pos0, int end) {
-                if (pos0 + n + d->hp().window + 64 > end) d->inject(feats, cap, n, pos0);
-            });
+            const int hz = ink::dflash2_tap_horizon(df->hp().window);
+            eng.enable_taps([d = df.get(), hz](const float * feats, int cap, int n, int pos0, int end) {
+                if (pos0 + n + hz > end) d->inject(feats, cap, n, pos0);
+            }, hz);
         }
         FILE * logf = logp.empty() ? nullptr : std::fopen(logp.c_str(), "a");
         Lookup lk;

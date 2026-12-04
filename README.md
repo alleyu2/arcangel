@@ -28,8 +28,8 @@
 GPUs: the Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an
 OpenAI-compatible API that [opencode](https://opencode.ai) and other coding agents use directly.
 
-- **Fast.** 100+ tok/s on coding tasks on an Arc B580, ~140 when rewriting files, 52 tok/s with 90k tokens of
-  context. About three times llama.cpp's generation speed on the same card, and four times its prompt speed.
+- **Fast.** ~140 tok/s writing new code on an Arc B580, ~250 when rewriting files, ~90 tok/s with 90k tokens of
+  context. About four times llama.cpp's generation speed on the same card, and eight times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB card; up to 1M on the Pro cards.
 - **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
   quantization or more context.
@@ -57,9 +57,9 @@ DSpark draft model) on the same card and model.
 
 | | ArcAngel | llama.cpp |
 |---|---|---|
-| Coding requests, short context | **103 tok/s** | 33-38 tok/s |
-| Generation at 30k / 90k of context | **71 / 52 tok/s** | ~18 / does not fit |
-| Prompt reading at 4k / 90k | **984 / 705 tok/s** | ~225 / does not fit |
+| New code, short context / rewriting a file | **141 / 251 tok/s** | 33-38 tok/s |
+| New code at 30k / 90k of context | **96 / 93 tok/s** | ~18 / does not fit |
+| Prompt reading at 4k / 90k | **1,843 / 1,356 tok/s** | ~225 / does not fit |
 
 Speculative decoding (copy drafting and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft
 model) is on by default and leaves the output unchanged: HumanEval / HumanEval+ score 94.5% / 90.2% with it.

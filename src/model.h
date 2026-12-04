@@ -87,6 +87,8 @@ struct Shard {
 // block boundary of the tensor's format.
 GgufTensor shard_tensor(const GgufTensor & t, const Hparams & full, Shard s, std::vector<uint8_t> & buf);
 
+uint64_t vram_margin_bytes();  // the safety margin every VRAM plan keeps free (model.cpp)
+
 class Model {
 public:
     // repack: store some formats in kernel-friendly layouts (the fast engine); the reference engine needs false

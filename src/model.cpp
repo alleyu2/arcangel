@@ -472,11 +472,20 @@ GgufTensor shard_tensor(const GgufTensor & t, const Hparams & h, Shard s, std::v
     return o;
 }
 
+// The one safety margin every VRAM plan and load check keeps free: the runtime's own allocations after start-up (check
+// graphs, library workspaces: ~200 MB measured on a B580) and the desktop's swings (~+-80 MB between runs). 384 MB; was
+// 512 for the engine and again 512 for the drafter on top (B580, 96k: a server run's lowest free VRAM was 453 MB).
+// INK_MARGIN_MB overrides it.
+uint64_t vram_margin_bytes() {
+    static const uint64_t m = (uint64_t) (getenv("INK_MARGIN_MB") ? std::max(0, atoi(getenv("INK_MARGIN_MB"))) : 384) << 20;
+    return m;
+}
+
 void Model::check_fits(sycl::queue & q, uint64_t need, const std::string & what) {
     const DeviceInfo d = describe(q.get_device());
     // INK_RESERVE_MB: more to leave free (the server sets it while the engine sizes itself, for the drafter it loads next)
     const char * rv = getenv("INK_RESERVE_MB");
-    const uint64_t margin = (512ull + (rv ? (uint64_t) std::max(0, atoi(rv)) : 0)) << 20;
+    const uint64_t margin = vram_margin_bytes() + ((rv ? (uint64_t) std::max(0, atoi(rv)) : 0) << 20);
     if (d.free_bytes && need + margin > d.free_bytes) {
         throw std::runtime_error("not enough free VRAM for " + what + ": need " + std::to_string(need >> 20) +
                                  " MiB + " + std::to_string(margin >> 20) + " MiB margin, the card has " +

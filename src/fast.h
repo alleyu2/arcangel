@@ -100,6 +100,7 @@ public:
     struct MemPlan;
     static MemPlan plan_memory(const Model & m, int n_ctx, int TB, int kv_bits, uint64_t free_bytes);
     static double prompt_score(const MemPlan & mp, int TB);
+    static int fa2_setting() { const char * e = getenv("INK_FA2"); return e ? atoi(e) : 2; }  // prompt attention kernel (prefill.cpp)
     struct PromptScratch { uint64_t bt = 0, kvp = 0, bth = 0, dqw = 0, dqx = 0, rows = 0, np = 0, T = 0, maxc = 0; int G = 1; } ps_;
     size_t place_group(int G, uint8_t * base, size_t cap, bool measure = false);  // group-dependent prompt scratch
     bool ts_on_ = false;  // offload: the group scratch lives in the hot-expert cache's VRAM (refilled after a prompt)
@@ -203,6 +204,7 @@ private:
     int n_ctx_;
     std::vector<void *> allocs_;
     template <typename T> T * dev(size_t n);
+    size_t dev_bytes_ = 0;  // what dev() allocated
     void ensure_sampler();
     float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
     int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;

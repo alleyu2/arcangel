@@ -4,24 +4,32 @@ Measured results per card. How the speed was reached, and what did not work: [PE
 
 ## Arc B580 (12 GB), full VRAM
 
-UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-11-29
-through the server at temperature 1; llama.cpp (Vulkan, with its DSpark draft model) on the same card with the
-same model.
+UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-12-04 on
+the nightly build through the server at temperature 1, two seeds each; llama.cpp (Vulkan, with its DSpark draft
+model) on the same card with the same model.
 
 | Generation | ArcAngel | llama.cpp |
 |---|---|---|
-| coding requests, short context | **103 tok/s** (~140 when rewriting files) | 33-38 tok/s |
-| new code with 4k of context | **75** | |
-| at 12k | **74** | 17-21 (a real opencode session) |
-| at 30k | **71** | ~18 |
-| at 90k | **52** | does not fit |
+| new code, short context (1,200 tokens) | **141 tok/s** | 33-38 tok/s |
+| rewriting a 150-line file (2,500 tokens) | **251** | |
+| short prose answer | **121** | |
+| new code after 4k of source files (500 tokens) | **107** | |
+| after 30k | **96** | ~18 |
+| after 90k | **93** | does not fit |
+
+Greedy (temperature 0), a single-file C++ library with tests, 4,096 tokens: **153** tok/s with no context, **129**
+after 30k of source files, **91** after 90k. Temperature-1 runs vary by up to ~15% with the sampled text (how much
+of it the drafter guesses).
 
 | Prompt reading | ArcAngel | llama.cpp |
 |---|---|---|
-| 4k tokens | **984 tok/s** | ~225 tok/s |
-| 16k | **943** | |
-| 32k | **883** | |
-| 90k | **705** (131 s) | does not fit |
+| 4k tokens | **1,843 tok/s** | ~225 tok/s |
+| 16k | **1,882** | |
+| 32k | **1,741** | |
+| 90k | **1,356** (66 s) | does not fit |
+
+Prompt reading in the server's setup (the DFlash2 drafter loaded, 96k of KV cache): the prompt path's scratch is what
+VRAM is left. With more room (a small context, no drafter) an 8k prompt reads at ~2,500 tok/s.
 
 **Speculative decoding** (on by default) guesses several tokens ahead and checks them in
 one batch: the output is the same, only faster. Copy drafting repeats text from the conversation (file rewrites,
@@ -37,9 +45,9 @@ UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 
 | | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), default, for comparison |
 |---|---|---|
-| Generation, short context | 44 tok/s | 79 tok/s |
-| Generation at 30k | 41 tok/s | 63 tok/s |
-| Prompt reading, 4k / 16k | 609 / 590 tok/s | 984 / 943 tok/s |
+| Generation, short context | 44 tok/s | 141 tok/s |
+| Generation at 30k | 41 tok/s | 96 tok/s |
+| Prompt reading, 4k / 16k | 609 / 590 tok/s | 1,843 / 1,882 tok/s |
 | Weights on the GPU / in RAM | 8.1 / 8.3 GiB | 8.5 / 0 GiB |
 
 The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)

@@ -31,6 +31,25 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
     step).
   - The LM head of checks of 4 and 8, and of DFlash2 drafts, on the matrix units (check of 8: 1.23 -> 0.80 ms).
   - The check buffers are part of the start-up memory plan.
+- **Prompt reading with the drafter loaded faster** (B580, UD-Q2_K_XL, 96k context, the server's setup; v1.1 read
+  4k / 90k prompts at 984 / 705 tok/s): 8k 1,214 -> 1,873 tok/s, 32k 1,354 -> 1,743, 86k 784 -> 1,379 (110 -> 62 s).
+  With a small context and no drafter 8k prompts still read at ~2,500 (1024-token chunks in groups of 8).
+  - Prompt attention runs a new kernel where each sub-group owns its 8 query rows end to end: the softmax in registers
+    on the matrix units' results, 40 query tokens per work-group instead of 16 (each key read and unpacked from the
+    4-bit cache 2.5x less often), double-buffered K/V tiles. An 86k prompt's attention 41 -> 30 s. It no longer needs
+    the packed fp16 key window (67 MB at 1024-token chunks: room for larger groups). `INK_FA2=1` uses it only past
+    16k keys, `INK_FA2=0` not at all.
+  - The automatic prompt chunk is chosen by a time-per-token model fitted to measurements; the previous score picked
+    256-token chunks whenever a little more VRAM was free (1,214 tok/s at 8k against 1,546 for 512).
+  - One VRAM safety margin, 384 MB (`INK_MARGIN_MB`), for the engine's plan and every load check: the engine kept
+    512 MB and the drafter another 512 MB of its own, so the drafter's load could fail on a desktop's normal swings.
+    The server reserves exactly the drafter's needs (360 MB) while the engine plans. Lowest free VRAM through a
+    server run: 352 MB (was 453).
+  - The drafter gets the features of the prompt's last 1,088 tokens (was 2,112, `INK_TAP_HORIZON`): the chunks
+    before them read grouped. Drafting is as good (code after a 29k prompt, a file edit), an 8k prompt 9% faster.
+  - The prompt's last chunks, which feed the drafter, are read grouped too (the drafter's features of a group
+    collected side by side, the drafter fed once the group is done): an 8k prompt 1,692 -> 1,873 tok/s.
+  - The memory plan's allowance for decode buffers is 16 MB (64 before; ~7 MB are allocated).
 - **Long prompts with DFlash2 ~25% faster**: loading the drafter turned off the grouped (visit-major) prompt path for
   the whole prompt, though the drafter only needs the last ~2k tokens' features. The chunks before them now take the
   grouped path (B580, 96k context, an 86k prompt: 110 -> 83 s).

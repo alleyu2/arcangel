@@ -6,6 +6,8 @@
 // 32, the drafter's own DP4A layouts).
 #pragma once
 
+#include <algorithm>
+#include <cstdlib>
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
@@ -58,6 +60,15 @@ private:
     sycl::queue & q_;
     std::vector<void *> allocs_;
 };
+
+// The prompt's last tokens whose features the drafter gets (INK_TAP_HORIZON overrides). The chunks before them read the
+// prompt grouped, so fewer is faster: 1,088 rather than its whole window + 64 (2,112). B580 replays: a 29k-token code
+// prompt drafts as well with 64-2,112 (65-69% kept), a 2k-token file edit 270-272 tok/s at 1,088 and 2,112, 263-265 at
+// 576; an 8k prompt reads at 1,695 tok/s at 1,088, 1,556 at 2,112 (1,789 at 576).
+inline int dflash2_tap_horizon(int window) {
+    const char * e = std::getenv("INK_TAP_HORIZON");
+    return e ? std::max(1, std::atoi(e)) : std::min(window + 64, 1088);
+}
 
 class Dflash2Engine {
 public:

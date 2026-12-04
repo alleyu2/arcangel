@@ -8,6 +8,8 @@
 #include "kernels.h"
 #include "quant.h"
 
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
 #endif
@@ -21,6 +23,15 @@
 
 namespace ink {
 
+#ifndef INK_FKT2
+#define INK_FKT2 32
+#endif
+#ifndef INK_FRPS
+#define INK_FRPS 1
+#endif
+#ifndef INK_FGRF
+#define INK_FGRF 256
+#endif
 namespace {
 
 constexpr int B = 8;    // tokens per sub-group in the batched matrix-vector kernel
@@ -847,10 +858,19 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         // block dequantized each key itself into local memory (~65 times a key in the sliding-window layers): the
         // kernel's largest cost. Off past 16k keys (full attention deep in a long prompt keeps the staging).
         static const bool use_kvp = !getenv("INK_KVP") || atoi(getenv("INK_KVP")) != 0;
+        // INK_FA2: 0 off, 1 past the packed window only, 2 (default) every key range: the packed window then is not
+        // needed (67 MB at 1024-token chunks: room for larger chunks), for ~3% of an 8k prompt
+        static const int fa2_mode = fa2_setting();
+        const bool use_fa2 = fa2_mode > 0, fa2_all = fa2_mode == 2;
         const int kbase = swa ? std::max(0, pos0 - n_swa + 1) : 0, kend = pos0 + n - 1;
         const int kstride = (kend - kbase + 1 + KT - 1) / KT * KT;
+        // the row-owning kernel below: by default for every key range; with INK_FA2=1 only past the packed window (deep full
+        // attention: 86k prompt 41 -> 30 s of attention), the old kernel on the packed window up to it (8k prompt 2,112 vs
+        // 2,052 tok/s, 16k 2,022 vs 1,997)
+        const bool fa2_on = use_fa2 && use_xmx && n_rel <= 16 && ratio >= 1 && ratio <= 16 && 16 / std::max(1, ratio) >= 1 &&
+                            ((kend - kbase + 1 + KT - 1) / KT * KT > 16384 + 2 * KT || fa2_all);
         sycl::half * kp = nullptr, * vp = nullptr;
-        if (use_kvp && use_xmx && rows % 8 == 0 && kstride <= 16384 + 2 * KT) {
+        if (!fa2_on && use_kvp && use_xmx && rows % 8 == 0 && kstride <= 16384 + 2 * KT) {
             const size_t need = (size_t) 2 * nkv * HD * kstride;
             if (need > kvp_n_) {
                 if (kvp_) sycl::free(kvp_, q_);
@@ -890,6 +910,260 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 *(sycl::vec<sycl::half, 16> *) (vp + (((size_t) kvh * (kstride / 2) + i / 2) * HD + d8) * 2) = w;
             }));
         }
+        // FA2 on the matrix units: a sub-group owns RPS 8-row tiles of one head (query rows) from start to end, so
+        // the softmax runs in registers on the S accumulators (lane = key column) with sub-group reductions, and
+        // only the f16 probabilities pass through a private slice of local memory to become the P.V operand. A
+        // work-group holds 16 / ratio x 8 x RPS query tokens (the old kernel: 16), so each key is loaded and
+        // unpacked that many fewer times; K/V tiles are double-buffered (the next tile's raw data is loaded into
+        // registers before this tile's work and unpacked into the other buffer after it: one barrier a tile).
+        // Tiles wholly below the diagonal and past the bias range skip the mask / bias work. Used past the packed window
+        // (fa2_on). Measured (B580, 16k prompt / 32k): one row tile a sub-group with 256 registers 2.01 / 5.67 s; two row
+        // tiles 15.5 s at 32k, 128 registers 10.9, 64-key tiles 4.2 at 16k (local memory: one work-group a core).
+        // Softmax is ~38% of it (sub-group reductions per row), staging 17%, P.V 13%, QK 8% (INK_FA2_SKIP 4 / 1 / 8 / 2).
+        constexpr int RPS = INK_FRPS, FKT = INK_FKT2;
+        const int QF = 16 / std::max(1, ratio) * 8 * RPS, FSG = ratio * QF / (8 * RPS);
+        if (fa2_on && FSG <= 16) {
+            const int nqf = (n + QF - 1) / QF;
+            static const int fskip_env = getenv("INK_FA2_SKIP") ? atoi(getenv("INK_FA2_SKIP")) : 0;  // developer aid
+            const int fskip = fskip_env;
+            namespace syclex = sycl::ext::oneapi::experimental;
+            P("b_attn", q_.submit([&](sycl::handler & cgh) {
+                using Half8 = sycl::vec<sycl::half, 8>;
+                using Half16 = sycl::vec<sycl::half, 16>;
+                constexpr int TILE = 2 * HD * FKT;  // halves: K^T then V
+                sycl::local_accessor<Half16, 1> sKV(2 * TILE / 16, cgh);                 // two tiles (Q staging before)
+                sycl::local_accessor<sycl::half, 1> sP((size_t) FSG * RPS * 8 * FKT, cgh);
+                cgh.parallel_for(sycl::nd_range<1>((size_t) nkv * nqf * FSG * SG, (size_t) FSG * SG),
+                                 syclex::properties{sycl::ext::intel::experimental::grf_size<INK_FGRF>},
+                                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                    const auto grp = it.get_group();
+                    const auto sg = it.get_sub_group();
+                    const int WGT = FSG * SG;
+                    const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
+                    const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+                    const int kvh = g / nqf, qb = g % nqf;
+                    const int tq0 = qb * QF, nu = sycl::min(QF, n - tq0), h0 = kvh * ratio;
+                    const int per_head = QF / (8 * RPS), j = sgid / per_head, u0 = (sgid % per_head) * 8 * RPS, head = h0 + j;
+                    auto * kvb = reinterpret_cast<sycl::half *>(sKV.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    auto pKVb = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(kvb);
+                    sycl::half * myP = &sP[(size_t) sgid * RPS * 8 * FKT];
+                    auto pP = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(myP);
+                    // Q (scaled, f16) into registers, staged through the tile space in batches of rows
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> qa[RPS][HD / 16];
+                    {
+                        constexpr int BR = 2 * TILE / HD;  // rows a batch
+                        const int rows_all = FSG * RPS * 8;
+                        for (int r0 = 0; r0 < rows_all; r0 += BR) {
+                            for (int i = t; i < BR * HD; i += WGT) {
+                                const int r = r0 + i / HD, d = i % HD, jj = r / QF, u = r % QF;
+                                kvb[i] = (sycl::half) (r < rows_all && u < nu ? qf[(size_t) (tq0 + u) * nh * HD + (h0 + jj) * HD + d] * scale : 0.0f);
+                            }
+                            sycl::group_barrier(grp);
+                            const int my0 = sgid * RPS * 8;
+                            #pragma unroll
+                            for (int mt = 0; mt < RPS; ++mt) {
+                                const int rr = my0 + mt * 8 - r0;
+                                if (rr >= 0 && rr < BR)
+                                    for (int kk = 0; kk < HD / 16; ++kk) xmx::joint_matrix_load(sg, qa[mt][kk], pKVb + rr * HD + kk * 16, HD);
+                            }
+                            sycl::group_barrier(grp);
+                        }
+                    }
+                    xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> o[RPS][HD / 16];
+                    #pragma unroll
+                    for (int mt = 0; mt < RPS; ++mt)
+                        for (int nn = 0; nn < HD / 16; ++nn) xmx::joint_matrix_fill(sg, o[mt][nn], 0.0f);
+                    float m_r[RPS][8], l_r[RPS][8];
+                    #pragma unroll
+                    for (int mt = 0; mt < RPS; ++mt)
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            m_r[mt][r] = -INFINITY;
+                            l_r[mt][r] = 0.0f;
+                        }
+                    const int pfirst = pos0 + tq0, plast = pos0 + tq0 + nu - 1;
+                    const int klo = swa ? sycl::max(0, pfirst - n_swa + 1) : 0;
+                    const int kt0 = klo / FKT * FKT;  // from the cache (4-bit: a quarter of the packed window's bytes)
+                    // a thread's share of a tile: KI K items and VI V items (8 values each)
+                    // a thread's share of a tile: KI items, each a key pair x 8 dims of K and of V
+                    constexpr int NIT = FKT / 2 * HD / 8, KI = (NIT + 255) / 256 + 1;
+                    sycl::uint2 rk[KI][2], rv[KI][2];
+                    sycl::half dk[KI][2], dv[KI][2];
+                    auto fetch = [&](int kt) {
+                        #pragma unroll
+                        for (int q2 = 0; q2 < KI; ++q2) {
+                            const int i = t + q2 * WGT;
+                            #pragma unroll
+                            for (int h2 = 0; h2 < 2; ++h2) {
+                                rk[q2][h2] = rv[q2][h2] = sycl::uint2{0u, 0u};
+                                dk[q2][h2] = dv[q2][h2] = (sycl::half) 0.0f;
+                            }
+                            if (i >= NIT) continue;
+                            const int c = 2 * (i / (HD / 8)), d8 = (i % (HD / 8)) * 8;
+                            #pragma unroll
+                            for (int h2 = 0; h2 < 2; ++h2) {
+                                const int k = kt + c + h2;
+                                if (k < klo || k > plast) continue;
+                                const size_t off = ((size_t) kvh * kvlen + (ring ? k % ring : k)) * HD + d8;
+                                if (kv4) {
+                                    rk[q2][h2][0] = *(const uint32_t *) ((const uint8_t *) kc + off / 2);
+                                    rv[q2][h2][0] = *(const uint32_t *) ((const uint8_t *) vc + off / 2);
+                                } else {
+                                    rk[q2][h2] = *(const sycl::uint2 *) (kc + off);
+                                    rv[q2][h2] = *(const sycl::uint2 *) (vc + off);
+                                }
+                                dk[q2][h2] = ksc[off / 32];
+                                dv[q2][h2] = vsc[off / 32];
+                            }
+                        }
+                    };
+                    auto vals8 = [=](sycl::uint2 w, sycl::half d, float * out) {
+                        const float df = (float) d;
+                        if (kv4) {
+                            for (int e2 = 0; e2 < 4; ++e2) {
+                                const uint32_t by = (w[0] >> (8 * e2)) & 0xFFu;
+                                out[2 * e2] = (float) ((int) (by & 15) - 8) * df;
+                                out[2 * e2 + 1] = (float) ((int) (by >> 4) - 8) * df;
+                            }
+                        } else {
+                            for (int e2 = 0; e2 < 8; ++e2) out[e2] = (float) (int8_t) ((w[e2 / 4] >> (8 * (e2 % 4))) & 0xFFu) * df;
+                        }
+                    };
+                    // K^T: (d / 2) * 2 FKT + 2 c + d % 2 -> keys c, c + 1 of a dim pair are 4 contiguous halves;
+                    // V: (c / 2) * 2 HD + 2 d + c % 2 -> the key pair's 8 dims are 16 contiguous halves
+                    auto commit = [&](int buf) {
+                        sycl::half * kb = kvb + buf * TILE;
+                        #pragma unroll
+                        for (int q2 = 0; q2 < KI; ++q2) {
+                            const int i = t + q2 * WGT;
+                            if (i >= NIT) continue;
+                            const int c = 2 * (i / (HD / 8)), d8 = (i % (HD / 8)) * 8;
+                            float k0[8], k1[8], v0[8], v1[8];
+                            vals8(rk[q2][0], dk[q2][0], k0);
+                            vals8(rk[q2][1], dk[q2][1], k1);
+                            vals8(rv[q2][0], dv[q2][0], v0);
+                            vals8(rv[q2][1], dv[q2][1], v1);
+                            #pragma unroll
+                            for (int e2 = 0; e2 < 8; e2 += 2)
+                                *(sycl::vec<sycl::half, 4> *) &kb[(d8 + e2) * FKT + 2 * c] =
+                                    sycl::vec<sycl::half, 4>((sycl::half) k0[e2], (sycl::half) k0[e2 + 1], (sycl::half) k1[e2], (sycl::half) k1[e2 + 1]);
+                            Half16 w;
+                            #pragma unroll
+                            for (int e2 = 0; e2 < 8; ++e2) {
+                                w[2 * e2] = (sycl::half) v0[e2];
+                                w[2 * e2 + 1] = (sycl::half) v1[e2];
+                            }
+                            *(Half16 *) &kb[HD * FKT + (c / 2) * 2 * HD + 2 * d8] = w;
+                        }
+                    };
+                    if (kt0 <= plast && !(fskip & 1)) {
+                        fetch(kt0);
+                        commit(0);
+                    }
+                    sycl::group_barrier(grp);
+                    int buf = 0;
+                    for (int kt = kt0; kt <= plast; kt += FKT) {
+                        const bool more = kt + FKT <= plast;
+                        if (more && !(fskip & 1)) fetch(kt + FKT);  // in flight during this tile's work
+                        auto pKT = pKVb + buf * TILE, pV = pKVb + buf * TILE + HD * FKT;
+                        // fast tile: every row sees every key, no bias (wholly before the diagonal, past the bias range)
+                        const bool fast = !swa && kt + FKT - 1 <= pfirst - extent && kt >= klo;
+                        #pragma unroll
+                        for (int mt = 0; mt < RPS; ++mt) {
+                            float sv[FKT / 16][8];
+                            #pragma unroll
+                            for (int a = 0; a < FKT / 16; ++a) {
+                                xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> sc;
+                                xmx::joint_matrix_fill(sg, sc, 0.0f);
+                                for (int kk = 0; kk < (fskip & 2 ? 0 : HD / 16); ++kk) {
+                                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
+                                    xmx::joint_matrix_load(sg, mb, pKT + kk * 16 * FKT + a * 32, 2 * FKT);
+                                    xmx::joint_matrix_mad(sg, sc, qa[mt][kk], mb, sc);
+                                }
+                                int r = 0;
+                                xmx::joint_matrix_apply(sg, sc, [&](float & x) { sv[a][r++] = x; });
+                            }
+                            if (!fast && !(fskip & 4)) {
+                                #pragma unroll
+                                for (int a = 0; a < FKT / 16; ++a)
+                                    #pragma unroll
+                                    for (int r = 0; r < 8; ++r) {
+                                        const int u = u0 + mt * 8 + r, p = pos0 + tq0 + u, k = kt + a * 16 + lane;
+                                        float x = -INFINITY;
+                                        if (u < nu && k >= klo && k <= p && (!swa || p - k < n_swa)) {
+                                            x = sv[a][r];
+                                            const int dist = p - k;
+                                            if (dist < extent) {
+                                                if (bt) x += (float) bt[((size_t) (tq0 + u) * nh + head) * extent + dist];
+                                                else
+                                                    for (int e = 0; e < n_rel; ++e) x += rb[e + n_rel * dist] * rf[((size_t) (tq0 + u) * nh + head) * n_rel + e];
+                                            }
+                                        }
+                                        sv[a][r] = x;
+                                    }
+                            }
+                            float al[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+                            #pragma unroll
+                            for (int r = 0; r < (fskip & 4 ? 0 : 8); ++r) {
+                                float mx = sv[0][r];
+                                #pragma unroll
+                                for (int a = 1; a < FKT / 16; ++a) mx = sycl::fmax(mx, sv[a][r]);
+                                const float mn = sycl::fmax(m_r[mt][r], sycl::reduce_over_group(sg, mx, sycl::maximum<float>()));
+                                float ps = 0.0f;
+                                #pragma unroll
+                                for (int a = 0; a < FKT / 16; ++a) {
+                                    const float pv = (mn == -INFINITY || sv[a][r] == -INFINITY) ? 0.0f : sycl::native::exp(sv[a][r] - mn);
+                                    ps += pv;
+                                    myP[(mt * 8 + r) * FKT + a * 16 + lane] = (sycl::half) pv;
+                                }
+                                al[r] = (mn == -INFINITY) ? 1.0f : (m_r[mt][r] == -INFINITY ? 0.0f : sycl::native::exp(m_r[mt][r] - mn));
+                                l_r[mt][r] = l_r[mt][r] * al[r] + sycl::reduce_over_group(sg, ps, sycl::plus<float>());
+                                m_r[mt][r] = mn;
+                            }
+                            sycl::group_barrier(sg);
+                            for (int nn = 0; nn < HD / 16; ++nn) {
+                                int r = 0;
+                                xmx::joint_matrix_apply(sg, o[mt][nn], [&](float & x) { x *= al[r++]; });
+                                for (int kk = 0; kk < (fskip & 8 ? 0 : FKT); kk += 16) {
+                                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
+                                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
+                                    xmx::joint_matrix_load(sg, ma, pP + mt * 8 * FKT + kk, FKT);
+                                    xmx::joint_matrix_load(sg, mb, pV + kk * HD + nn * 32, 2 * HD);
+                                    xmx::joint_matrix_mad(sg, o[mt][nn], ma, mb, o[mt][nn]);
+                                }
+                            }
+                            sycl::group_barrier(sg);  // P is rewritten by the next row tile
+                        }
+                        if (more && !(fskip & 1)) commit(buf ^ 1);
+                        sycl::group_barrier(grp);  // the next tile is in place; this one is free for the tile after
+                        buf ^= 1;
+                    }
+                    // finish: the sink joins the denominator, then the output gate; element-wise (a block can end past
+                    // the chunk buffer)
+                    #pragma unroll
+                    for (int mt = 0; mt < RPS; ++mt) {
+                        float inv[8];
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            const int u = u0 + mt * 8 + r;
+                            inv[r] = (u < nu && m_r[mt][r] != -INFINITY)
+                                         ? 1.0f / (l_r[mt][r] + sycl::exp(pr[(size_t) (tq0 + u) * PJ + 5504 + head] - m_r[mt][r]))
+                                         : 0.0f;
+                        }
+                        for (int nn = 0; nn < HD / 16; ++nn) {
+                            int r = 0;
+                            xmx::joint_matrix_apply(sg, o[mt][nn], [&](float & x) {
+                                const int u = u0 + mt * 8 + r, d = nn * 16 + lane;
+                                if (u < nu)
+                                    att[(size_t) (tq0 + u) * nh * HD + head * HD + d] =
+                                        x * inv[r] * sigmoidf(pr[(size_t) (tq0 + u) * PJ + 5528 + head * HD + d]);
+                                ++r;
+                            });
+                        }
+                    }
+                });
+            }));
+        } else
         if (use_xmx && rows % 8 == 0) {
         // XMX version: S = Q K^T and O += P V on the matrix units, softmax and bias on the vector units. The
         // queries (as A fragments) and the output accumulators stay in registers for the whole key loop; the
@@ -1822,14 +2096,18 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
 // attention half (bvisit, stopping at the FFN input) with its own residual / depth-mix state, then one expert pass
 // takes all G chunks' tokens (G times the tokens per expert GEMM, each expert's weights unpacked once instead of G
 // times), then each chunk its post convolution and residual, in order. Off (INK_VGROUP <= 1) unless every layer takes
-// the library expert path; not with drafter taps, hooks or tensor parallel.
+// the library expert path; not with hooks or tensor parallel. With drafter taps a group is at most what the tap buffers
+// hold (the prompt's tail: enable_taps sizes them for it).
 bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
 #ifdef INK_MKL
     const int G = vgroup_;
     const Hparams & h = hp_;
-    if (G <= 1 || !dqe_ || !use_xmx || tgt_feats_ || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
+    if (G <= 1 || !dqe_ || !use_xmx || bhook || link_ || (int) tokens.size() <= TB_ || TB_ < 64) return false;
     const size_t TD = (size_t) TB_ * D;
-    const int cap = G * TB_;
+    // drafter taps: each group's chunks side by side in the tap buffers, the drafter fed once a group is done
+    const bool taps = tgt_feats_ != nullptr;
+    const int cap = taps ? std::min(G, tap_cap_ / TB_) * TB_ : G * TB_;
+    if (taps && cap < 2 * TB_) return false;
     if ((int) gmstate_.size() < G || gmcap_ < cap) return false;  // not planned at start-up
     auto use = [&](int g) {
         bxa_ = gmstate_[g].xa;
@@ -1851,6 +2129,13 @@ bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
             embed(ns[g]);
         }
         for (size_t i = 0; i < vs.size(); ++i) {
+            if (taps && (i == 5 || i == 23 || i == 41)) {
+                const int tap = i == 5 ? 0 : (i == 23 ? 1 : 2);
+                for (int g = 0; g < ng; ++g) {
+                    use(g);
+                    P("b_tap", q_.memcpy(tgt_feats_ + ((size_t) tap * tap_cap_ + (size_t) g * TB_) * D, bxa_, (size_t) ns[g] * D * sizeof(float)));
+                }
+            }
             for (int g = 0; g < ng; ++g) {
                 use(g);
                 bv_pre_ = true;
@@ -1874,6 +2159,22 @@ bool FastEngine::prefill_vmajor(const std::vector<int> & tokens, int pos0) {
                 bhist("b_conv", yg, D, vs[i].slot, 2 * kvw + D, D, ns[g]);
                 if ((int) i + 1 == m_.schedule.prelude_end) P("b_prelude", q_.memcpy(bprelude_, bxa_, (size_t) ns[g] * D * sizeof(float)));
             }
+        }
+        if (taps) {  // the output mix of every token (the drafter's fourth tap), then the drafter takes the group
+            for (int g = 0; g < ng; ++g) {
+                use(g);
+                BMix a;
+                for (size_t s = 0; s < m_.schedule.out_blocks.size(); ++s) a.st[s] = bstore_ + (size_t) m_.schedule.out_blocks[s] * TD;
+                a.ns = (int) m_.schedule.out_blocks.size();
+                a.cur = bxa_;
+                a.qw = m_.output_res_query.f32();
+                a.nq = 1;
+                a.eps = h.eps;
+                a.out[0] = tgt_feats_ + ((size_t) 3 * tap_cap_ + (size_t) g * TB_) * D;
+                a.normw[0] = m_.output_norm.f32();
+                P("b_out", k_bmix(q_, a, ns[g]));
+            }
+            if (tap_cb_) tap_cb_(tgt_feats_, tap_cap_, N, ps[0], pos0 + (int) tokens.size());
         }
         if (c0 + (size_t) N == tokens.size()) {  // logits for the last token: the output mix over its blocks, norm, LM head
             const int gl = ng - 1, n = ns[gl];

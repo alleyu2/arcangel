@@ -730,6 +730,61 @@ Traps: the dev build JIT-compiles a changed kernel on its first use, inside a ti
 105); warm up after each rebuild. `bench-spec` needs the server's `INK_RESERVE_MB=330` while the engine plans, or
 the prompt scratch takes the drafter's VRAM (it now sets it itself).
 
+## Long prompts (2026-12-04, B580)
+
+UD-Q2_K_XL, 96k context, 4-bit KV, an 86k-token prompt through the C API as the server runs it (DFlash2 loaded,
+330 MB reserved for it while the engine plans): 109.7 s -> 83.3 s -> **65.9 s** (784 -> 1,305 tok/s). Correctness:
+`test-forward` MATCH; 40k-prompt logits against the previous code, same top token on every row.
+
+- **Drafter taps turned off the visit-major path for the whole prompt** (`prefill_vmajor` returned early with taps on),
+  while DFlash2 only reads the last window + 64 tokens. The whole chunks before those now run visit-major without
+  taps (`enable_taps` takes the horizon): 109.7 -> 83.3 s, the same as without the drafter.
+- **Attention was 41 of the 83 s.** Past the packed window (16k keys) every 16-query block unpacked every key from the
+  cache (64 times a key in a 1024-token chunk); at 32k the old kernel's time split softmax 29%, staging 27%, P.V
+  21%, QK 11% (`INK_ATT_SKIP`). New kernel for those key ranges (`FA2` in `prefill.cpp`): a sub-group owns 8 query
+  rows from start to end (softmax in registers on the S accumulators, sub-group reductions, only the f16 P through
+  local memory), 40 query tokens a work-group, double-buffered 32-key tiles straight from the 4-bit cache with one
+  barrier a tile: attention at 32k 6.45 -> 5.67 s, at 86k 41.3 -> 29.8 s. Up to 16k keys the old kernel on the packed
+  window stays faster (16k prompt 1.84 vs 2.01 s), so each chunk takes the kernel for its key range.
+
+Then, with the server's real VRAM (the drafter loaded, 96k context; `bench-prefill` without a drafter reserve
+overstated it):
+
+| | 8k | 32k | 86k |
+|---|---|---|---|
+| chunk score picked 256 x 7 | 1,214 tok/s | 1,354 | 1,094 |
+| time-per-token score (512 x 3), the new kernel for every key range (512 x 4) | 1,546 | 1,613 | 1,318 |
+| one 384 MB margin, the server reserving the drafter's 360 MB (512 x 5) | 1,554 | 1,676 | 1,361 |
+| drafter taps for the last 1,088 tokens (was 2,112) | 1,692 | 1,698 | 1,367 |
+| the tail chunks read visit-major with their taps (tap buffers for 3 chunks: 57 MB, reserve 360 -> 420 MB) | **1,873** | **1,743** | **1,379** |
+
+At 64k / 48k context (KV 666 / 522 MB) the same setup reads 8k prompts at 2,054 / 2,062 tok/s (1024-token chunks);
+with a small context and no drafter 2,498 (1024 x 8) to 2,580 (4096, `INK_FA2=1`). Lowest free VRAM through a server
+run: 297 MB. What is still unplanned: each check size's command graph (~27 MB each, ~110 MB for 2 / 4 / 8 / 16) and
+~58 MB of the prompt path's runtime allocations, inside the margin. The plan matches the engine's allocations within
+~10 MB (its decode allowance was 64 MB for ~7 MB allocated).
+
+- The new kernel everywhere instead of the old one on the packed window up to 16k keys: 8k prompt 2,112 -> 2,052 tok/s,
+  16k 2,022 -> 1,997, for 67 MB at 1024-token chunks. The bias table stays: without it 8-19% slower.
+- Margins: the engine kept 512 MB + the reserve, the drafter another 512 MB after its state. A server run's lowest
+  free VRAM was 453 MB; with one 384 MB margin 352-368 MB (three runs, the drafter loading each time). About 200 MB
+  of the margin goes to allocations after start-up (check graphs, library workspaces).
+- Drafter horizon: a 29k-token code prompt + 800 greedy tokens keeps 65-69% of drafted tokens with 64 to 2,112
+  prompt tokens of features; a 2k-token file edit 270-273 tok/s at 1,088 and 2,112, 263-265 at 576.
+- Lending the drafter's weight VRAM to the prompt path during the chunks before the horizon (restored from a host copy
+  in ~25 ms): no gain, the engine's own plan already allowed larger groups than the 265 MB held.
+
+Tried and rejected:
+
+- Packing the whole key range in 16k segments (state carried between segments): 86k attention 41 -> 74 s. The packed
+  window is f16, 4x the 4-bit cache, and a 67 MB segment does not stay in the 18 MB L2, so each of the 64 query
+  blocks re-read it from memory.
+- In the new kernel: two row tiles a sub-group (15.5 s at 32k, spills), 128 registers (10.9 s), 64-key tiles (one
+  work-group a core for local memory). First version: scalar f16 stores staging V and precise `exp` cost 3.08 vs 2.01 s
+  at 16k.
+- KV cache in system RAM (asked): decode reads the full-attention K/V every token (~740 MB at 80k): ~57 ms over PCIe
+  4.0 x8 against ~1.6 ms from VRAM.
+
 ## Decode cost of the allocated context (2026-12-02)
 
 Decode and check attention split the keys into 256-key slices, a work-group per slice. The command graph is recorded
