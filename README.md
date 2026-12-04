@@ -28,11 +28,11 @@
 B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
-- **Fast.** Inkling 2 Mini on an Arc B580: ~135 tok/s writing new code, ~270 rewriting files, ~80 with 90k tokens of
-  context. About four times llama.cpp's generation speed on the same card, and seven times its prompt speed.
+- **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~107 with
+  Qwen4-35B-A3B; about four times llama.cpp's generation speed on the same card, and seven times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB card; up to 1M on the Pro cards.
-- **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
-  quantization or more context.
+- **Recipes per card.** Each model gets a recipe for each card's memory: everything in VRAM for speed, or experts in
+  system RAM for a better quantization or more context.
 - **One command.** The installer detects the card, picks the model and sets up the server and opencode,
   natively or in Docker.
 
@@ -45,7 +45,8 @@ git clone https://github.com/itstxl/arcangel && cd arcangel
 
 It detects your card, asks which setup you want, shows a plan, and after one confirmation installs the GPU
 runtime if needed, downloads the right model, builds the engine for your card and starts the `arcangel`
-service. Then pick **Inkling 2 Mini (ArcAngel)** in opencode.
+service. `./install.sh --model qwen4` installs Qwen4-35B-A3B instead. Then pick the model in opencode (**Inkling 2
+Mini (ArcAngel)** or **Qwen4-35B-A3B (ArcAngel)**).
 
 Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md). Containers:
 [docs/docker.md](docs/docker.md) (`ghcr.io/itstxl/arcangel`).

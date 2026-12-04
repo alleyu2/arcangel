@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ArcAngel installer: Inkling 2 Mini on an Intel Arc Battlemage card, as a local OpenAI-compatible server.
+# ArcAngel installer: a model (Inkling 2 Mini, or Qwen4-35B-A3B with --model qwen4) on an Intel Arc card, as a local
+# OpenAI-compatible server.
 #
 #   ./install.sh                  interactive: detects the card, asks before changing anything
 #   ./install.sh --card b580 -y   non-interactive
@@ -9,10 +10,11 @@
 # What it does (each step skips itself when already done, so re-running is safe):
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
 #      or context), "offload" (part of the experts in system RAM: better quant or more context, slower) or, with
-#      two of the same card, "dual" (EXPERIMENTAL: the model split across both cards)
+#      two of the same card, "dual" (EXPERIMENTAL: the model split across both cards); with --model qwen4 the
+#      recipe "q2" or "q4" (cards-qwen4.tsv)
 #   2. checks the build tools and GPU runtime (on Arch-based systems it can install them with pacman)
 #   3. downloads the model from Hugging Face (unsloth/Inkling-2-Mini-GGUF) and the tokenizer and chat
-#      template (thinkingmachines/Inkling-2-Mini)
+#      template (thinkingmachines/Inkling-2-Mini); Qwen4: both files of unsloth/Qwen4-35B-A3B-GGUF
 #   4. builds the engine for the card's chip
 #   5. writes ~/.config/arcangel/arcangel.env and a systemd user service, `arcangel`
 #   6. optionally adds the model to opencode (~/.config/opencode/opencode.json, backed up first)
@@ -49,7 +51,7 @@ dflash2=1
 family=inkling  # or qwen4 (--model qwen4)
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
   cat <<EOF
 
 Options:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible server for ArcAngel, the Inkling 2 Mini engine (libinkling.so).
+"""OpenAI-compatible server for ArcAngel, the engine in libinkling.so (Inkling 2 Mini, Qwen4-35B-A3B).
 
     inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
 
