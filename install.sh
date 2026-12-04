@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# ArcAngel installer: a model (Inkling 2 Mini, or Qwen4-35B-A3B with --model qwen4) on an Intel Arc card, as a local
+# ArcAngel installer: a model (Inkling 2 Mini or Qwen4-35B-A3B, asked for) on an Intel Arc card, as a local
 # OpenAI-compatible server.
 #
 #   ./install.sh                  interactive: detects the card, asks before changing anything
 #   ./install.sh --card b580 -y   non-interactive
 #   ./install.sh --list-cards
-#   ./install.sh --model qwen4    Qwen4-35B-A3B instead of Inkling 2 Mini (recipes in cards-qwen4.tsv)
+#   ./install.sh --model qwen4    Qwen4-35B-A3B without asking (recipes in cards-qwen4.tsv); --model inkling,
+#                                 or -y, Inkling 2 Mini
 #
 # What it does (each step skips itself when already done, so re-running is safe):
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
@@ -48,7 +49,8 @@ version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO/server/inkling_server.p
 
 route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 build_image=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
 dflash2=1
-family=inkling  # or qwen4 (--model qwen4)
+family=inkling  # or qwen4 (--model qwen4, or picked from a menu when no --model is given)
+model_set=0
 
 usage() {
   sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
@@ -87,7 +89,7 @@ while [ $# -gt 0 ]; do
     --docker) route=docker ;;
     --build-image) build_image=1 ;;
     --native) route=native ;;
-    --model) case $2 in qwen4|Qwen4) family=qwen4 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
+    --model) model_set=1; case $2 in qwen4|Qwen4) family=qwen4 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
     --models-dir) models_dir=$2; shift ;;
     --ctx) ctx=$2; shift ;;
     --kv-bits) kv=$2; shift ;;
@@ -107,6 +109,8 @@ while [ $# -gt 0 ]; do
 done
 
 case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; esac
+# --setup names one model's recipes: q2 / q4 are Qwen4's, vram / offload / dual Inkling's
+case $setup in q2|q4) [ $model_set = 1 ] || family=qwen4; model_set=1 ;; vram|offload|dual) model_set=1 ;; esac
 
 # ------------------------------------------------------------------------------------------------------
 # helpers
@@ -244,6 +248,15 @@ fi
 [ -n "$(field "$card" 1)" ] || die "unknown card '$card' (see --list-cards)"
 chip=$(field "$card" 2); cname=$(field "$card" 9)
 mem_gib=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 + 0.5 }' /proc/meminfo 2>/dev/null || echo 0)
+# the model, when no --model / --setup chose it: Inkling 2 Mini with -y, and where the card has no Qwen4 recipe
+if [ $model_set = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ]; then
+  echo
+  echo "  Models:"
+  echo "    1) Inkling 2 Mini   (Thinking Machines Lab) all in VRAM; the fastest (B580: ~135 tok/s new code)"
+  echo "    2) Qwen4-35B-A3B    (Qwen) experts in system RAM, needs 32 GB of RAM (B580: ~107 tok/s new code)"
+  read -r -p "  Which model? [1] " pick
+  case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; *) die "no such choice: $pick" ;; esac
+fi
 if [ $family = qwen4 ]; then
   [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
     die "no Qwen4 recipe for the $cname yet (an integrated GPU: its memory is the system's, the expert cache would hold the experts twice)"
@@ -429,7 +442,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
     if [ $build_image = 1 ]; then
       echo "  image:     build the arcangel image for $chip from this checkout (docker compose build, a few minutes)"
     else
-      echo "  image:     pull $IMAGE (built and signed from main by GitHub Actions); if that fails, build it here"
+      echo "  image:     pull $IMAGE (built and signed by GitHub Actions from the $([ "${IMAGE##*:}" = nightly ] && echo nightly || echo main) branch); if that fails, build it here"
     fi
   else
     echo "  packages:  install the compiler / GPU runtime if missing (your package manager, asks for your password)"
@@ -957,10 +970,6 @@ step "4/6 Image"
 # compose.yaml runs whatever is tagged "arcangel", so a pulled image is tagged that way. Building here is the
 # fallback (offline, image not published or not public yet) and what --build-image asks for (a modified checkout).
 pulled=0
-if [ $family = qwen4 ] && [ $build_image = 0 ]; then
-  warn "Qwen4 needs an image with the Qwen4 engine: building it from this checkout"
-  build_image=1
-fi
 if [ $build_image = 0 ]; then
   echo "  pulling $IMAGE"
   if docker pull -q "$IMAGE" >/dev/null 2>&1 && docker tag "$IMAGE" arcangel; then
