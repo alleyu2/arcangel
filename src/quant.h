@@ -14,7 +14,8 @@ namespace ink::q {
 
 enum Type : uint32_t {
     F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
-    IQ3_XXS = 18, IQ1_S = 19, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42,
+    IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40,
+    Q2_0 = 42,
     // repacked layouts (kernel formats, never in a file): values in one aligned plane, scales in another
     Q5_0R = 1006,    // low nibbles (16B/32); qh u32 (4B/32); f16 d (2B/32)
     Q8_0R = 1008,
@@ -87,6 +88,8 @@ constexpr BlockShape shape(uint32_t t) {
         case IQ1_S: return {256, 50};
         case IQ2_S: return {256, 82};
         case IQ4_XS: return {256, 136};
+        case IQ4_NL: return {32, 18};
+        case IQ3_S: return {256, 110};
         case MXFP4: return {32, 17};
         case NVFP4: return {64, 36};
         case Q2_0: return {64, 18};
@@ -112,6 +115,7 @@ struct Tabs {
     const uint64_t * iq2xs = tables::iq2xs_grid;
     const uint64_t * iq2s = tables::iq2s_grid;
     const uint32_t * iq3xxs = tables::iq3xxs_grid;
+    const uint32_t * iq3s = tables::iq3s_grid;
     const uint64_t * iq1s = tables::iq1s_grid;
     const uint8_t * ksigns = tables::ksigns_iq2xs;
 };
@@ -263,6 +267,31 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             for (int j = 0; j < 16; ++j) {
                 out(j + 0, dl * kvalues_iq4nl[qs[j] & 0xf]);
                 out(j + 16, dl * kvalues_iq4nl[qs[j] >> 4]);
+            }
+            break;
+        }
+        case IQ4_NL: {  // d, qs[16]: 32 values, one block
+            const float d = f16(b);
+            const uint8_t * qs = b + 2;
+            for (int j = 0; j < 16; ++j) {
+                out(j + 0, d * kvalues_iq4nl[qs[j] & 0xf]);
+                out(j + 16, d * kvalues_iq4nl[qs[j] >> 4]);
+            }
+            break;
+        }
+        case IQ3_S: {  // d, qs[64] grid indices (low 8 bits), qh[8] (bit 9 per index), signs[32], scales[4]
+            const float d = f16(b);
+            const uint8_t * qs = b + 2 + 8 * chunk;
+            const uint32_t qh = b[66 + chunk];
+            const uint8_t * signs = b + 74 + 4 * chunk;
+            const float db = d * (float) (1 + 2 * ((b[106 + chunk / 2] >> (4 * (chunk % 2))) & 0xf));
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = T.iq3s[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256)];
+                const uint32_t g2 = T.iq3s[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+                for (int j = 0; j < 4; ++j) {
+                    out(8 * l + j + 0, db * byte_of(g1, j) * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f));
+                    out(8 * l + j + 4, db * byte_of(g2, j) * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+                }
             }
             break;
         }

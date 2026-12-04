@@ -10,7 +10,7 @@ git clone https://github.com/itstxl/arcangel && cd arcangel
 ```
 
 The installer asks which card you have (it detects it), which setup you want (full VRAM or offload, see
-[below](../README.md#supported-gpus)) and, if Docker is available, whether to run natively or in a container. It shows
+[below](../README.md#models)) and, if Docker is available, whether to run natively or in a container. It shows
 a plan, and after one "Go ahead?" it:
 
 1. installs the compiler and GPU runtime if they are missing (asks for your password), or builds a Docker image

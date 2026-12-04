@@ -1,4 +1,5 @@
-# ArcAngel card profiles, read by install.sh. One line per card, tab separated.
+# ArcAngel card profiles, read by install.sh. One line per card, tab separated. (Qwen4-35B-A3B's recipes, for
+# install.sh --model qwen4: cards-qwen4.tsv; detection and chips come from here.)
 #
 # id      the --card name
 # chip    AOT compile target (bmg_g21, bmg_g31, or lnl_m)

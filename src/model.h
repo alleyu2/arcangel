@@ -89,6 +89,11 @@ GgufTensor shard_tensor(const GgufTensor & t, const Hparams & full, Shard s, std
 
 uint64_t vram_margin_bytes();  // the safety margin every VRAM plan keeps free (model.cpp)
 
+// One tensor to the device (host = pinned host memory), repacked into its kernel layout when `repack` (quant.h R
+// formats; lossless). Used by other models' loaders (qwen4.cpp); counts the bytes into `total`.
+W load_weight(sycl::queue & q, const GgufTensor * t, const std::string & name, uint64_t & total,
+              std::vector<void *> & allocs, bool repack, bool host = false);
+
 class Model {
 public:
     // repack: store some formats in kernel-friendly layouts (the fast engine); the reference engine needs false

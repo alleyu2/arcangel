@@ -47,6 +47,116 @@ Speculative decoding since this table (greedy, not the same conditions): edits ~
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
 
+## Qwen4-35B-A3B (2026-12-04, B580)
+
+Second model, own engine (`src/qwen4.cpp`, see [docs/qwen4.md](docs/qwen4.md)); nothing here touches Inkling.
+UD-Q2_K_XL, experts in pinned system RAM with a hot-expert cache in VRAM (offload by construction: 12.8 GB of experts),
+MTP drafting (k = 1) + copy drafting through the server, greedy. Correctness gate: `test-qwen4 MODEL ref30 30` against
+llama.cpp CPU dumps (mean KL ~0.012-0.015, same top token except near-ties) and `reflong` (3.9k prompt, indexer).
+
+| | before (2026-12-04 morning) | now | Inkling 2 Mini offload |
+|---|---|---|---|
+| server, short prose | 47.2 tok/s | 88.7 | 51.4 |
+| server, new code (1,200 tokens) | 56.3 | 100.6 | 59.3 |
+| server, file edit (copy-heavy) | 85.0 | 143.9 | 87.0 |
+| plain decode, 400-token context (`bench-qwen4`) | ~17.2 ms/token (58 tok/s) | 11.8-11.9 ms (84-85 tok/s) | |
+| plain decode, 16-token context | 18.4 ms | 10.5 ms | |
+| a check of 2 / 3 / 4 tokens | 23 ms (2) | 15.1 / 19.6 / 22.3 ms | |
+
+Server numbers: 32k context, warm (second pass of `bench/sbench.py 8099 short code edit`; the first pass after a
+start JITs kernels and faults the n-gram table in).
+
+**The fused decode path** (default; `Q4_FAST=0` restores the per-op path the layer-by-layer reference test hooks):
+one pass handles 1-4 tokens (a decode step or a check), positions on the device, ~12 kernels a DeltaNet layer.
+What it took, roughly in order of gain:
+
+- Matvecs with the token count as a template parameter (1, 2, 4) and per-shape row splits (2 rows a sub-group, 2-4
+  sub-groups a row; the LM head 4 rows a sub-group): 300 -> 390 GB/s on the large matrices.
+- Device-managed expert cache: the top-k kernel admits every missed expert into the slot of the lowest-scored expert
+  the batch does not use (decayed counts on the device), the gate-up kernel copies it in from host memory while it
+  computes. The old refresh every 16 tokens copied ~12 experts a token over PCIe on top of ~20 zero-copy misses;
+  admit-on-miss makes the misses the only PCIe traffic (simulated on routing traces: 32 -> 14 transfers a token).
+  400-token context 17.15 -> 14.3 ms.
+- Planar Q6_K LM head (`Q6_KP`, the file's bytes, 417 MB) instead of Q6_KR (int8, 540 MB): 1.30 -> 1.06 ms.
+- Attention over 32-key chunks (was 256: 4 work-groups at 400 keys): 1.14 -> 0.22 ms a token at 400 keys.
+- hc pre + hc down in one launch (every work-group normalises and quantizes the whole 8192 input into local memory;
+  the residual ping-pongs between two buffers), router + top-k in one launch (the last work-group selects), the
+  shared expert and the expert copies inside the gate-up launch, beta/alpha rows inside the qkvz launch.
+- `step_argmax` / `verify_argmax` take the argmax on the GPU (the server's greedy path copied 1 MB of logits a token).
+- Checks: each distinct expert of the batch decoded once for all its tokens (consecutive tokens share ~45% of their
+  experts); sub-group top-k; one-pass admission.
+- VRAM margin 640 -> 320 MB (a long prompt uses ~90 MB of it): +8 cache slots.
+
+Limits found:
+
+- Expert decode is ALU-bound (~120 instructions per 32-weight IQ3 block; the same speed with the weights in L2).
+- Misses are PCIe-bound: ~13-14 GB/s zero-copy, ~1.25 MB an expert; 5-10% of expert reads miss at 126 slots.
+- Each extra token of a check adds ~4 ms (its own experts, misses). Checks of 8 (FT = 8) were slower per token in the
+  server than checks of 4, so checks stay at 4.
+- The n-gram table (11.5 GB, memory-mapped IQ4_NL) is read on the host every token: ~0.05 ms when cached, **~9.5 ms
+  a token when the page cache has dropped it** (31 GB RAM, 12.8 GB of it pinned experts). Seen after many model
+  reloads; a long-running server faults it back in, but a cold start decodes slowly for a while.
+
+Tried and slower: SYCL command graphs (0.65 vs 2.85 us a tiny kernel, but kernels that read host memory run slower
+inside a graph, so the step was slower overall), expert copies on a second queue, per-lane or signed codebooks in
+local memory, more parallel expert kernels (a sub-group per (row, expert)), conv + recurrence in one kernel (16
+work-groups, `Q4_DREC2`), predictive expert prefetch (next layer's router on this layer's input: 61% recall, 24% of
+the prefetched experts used).
+
+**Prompt reading** (Q2, B580, chunks of 1024; 2026-12-04 evening): 4k 889 -> 1,260 tok/s, 16k 887 -> 1,186.
+
+- MoE "group" was 200 ms of every 1024-token chunk: the routing ids' read-back and the pair tables' upload were
+  `q_.memcpy`, which runs on the copy engine behind the next layer's expert prefetch (`cq_`). As small kernels on the
+  compute engine (`kcopy`, pinned host memory read / written directly): 31 ms. 16k: 905 -> 1,080 tok/s.
+- Indexer scores past 2k tokens (every query x every pooled block, a work-item per pair, O(context) a query): fp32
+  oneMKL GEMMs over block ranges of 16k ([64 queries x 4 heads] x 128 . blocks^T) and a relu-sum kernel: 266 -> 17 ms a
+  chunk at 16k (more at longer contexts). Same greedy output after a 16k prompt. `Q4_NO_IDX_GEMM` restores the old one.
+- The full expert-cache refresh after a prompt (~250 ms, ~2,300 expert copies) only after prompts of >= 1024 tokens
+  (`Q4_REFRESH_MIN`); a short follow-up turn leaves the trunk layers to decode's admissions.
+
+- Prompt chunk: 2048 by default when the hot-expert cache keeps >= 64 slots with its larger scratch (~385 KB a chunk
+  token), else 1024, else 512 (`--chunk` / `Q4_CHUNK` override). B580 recipes: Q2 96k 8-bit 115 -> 107 slots, Q4 96k
+  4-bit 74 -> 69, both at 2048. Server, Q2 recipe, all of the above + 2048 against the morning's 1024: prompt 4k / 30k
+  / 90k 913 / 797 / 642 -> 1,328 / 1,298 / 1,258 tok/s (edit TTFT 2.0 -> 1.2 s); decode short / code / edit 81 / 99 /
+  132 -> 77 / 96 / 131, new code after 4k / 30k / 90k 74 / 69 / 63 -> 73 / 68 / 67. Q4 recipe (UD-Q4_K_XL, 96k, 4-bit):
+  prompt ~713 tok/s at 1024 -> 1,067 / 1,026 / 1,021 at 2048; decode 45 / 47 / 60, new code 41 / 38 / 35.
+
+- Lending: the big prompt scratch (~770 MB at 2048) and the expert staging (~380 MB) sit idle during decode, so they
+  live in the last slots of the hot-expert cache: one region holds every layer's lendable slots; a prompt longer than
+  128 tokens (16 with raw K-quant experts, which read badly from host memory without staging) empties them and uses
+  the region, then gives it back empty (the refresh or decode's admissions refill it). Decode, checks, MTP rows and
+  short prompts use a permanent 128-row scratch. B580 at 96k: Q2 8-bit 107 -> 130 slots (24 lent), Q4 4-bit 69 -> 87
+  (19 lent). Server: Q2 short / code / edit 77 / 96 / 131 -> 83 / 107 / 148 tok/s, new code after 4k / 30k / 90k 73
+  / 68 / 67 -> 77 / 73 / 70, prompt unchanged (1,306 / 1,292 / 1,258); Q4 45 / 47 / 60 -> 49 / 52 / 68, 41 / 38 / 35
+  -> 45 / 43 / 39, prompt 1,039 / 1,042 / 1,011. Cache bytes checked after a lent prompt and decode; KL unchanged.
+
+Left at 16k, per 1024-token chunk (~860 ms): MoE ~250 ms (gate-up 122, down 79, shared 21), attention ~260 ms
+(`attend_dec` 16 queries a launch: K/V re-read per query; the indexer's per-query lists differ, so a shared-tile
+kernel needs care), hc mixers 143, DeltaNet 110.
+
+Context on the B580 (Q2; every token of context comes out of the expert cache, ~52 MB a slot):
+
+| context | 32k | 96k | 128k | 192k | 256k |
+|---|---|---|---|---|---|
+| cache slots per layer (of 256), f16 K/V | 126 | 95 | 79 | 47 | 16 |
+| 8-bit K/V | | 115 | | 89 | 71 |
+| 4-bit K/V | | 126 | | 111 | 101 |
+
+The device-managed cache works from 16 slots (misses beyond the free slots read host memory). Server at 96k, f16
+(95 slots): short 79.7, code 89.6, edit 121.1 tok/s (32k: 88.7 / 100.6 / 143.9).
+
+**Quantized K/V** (`--kv-bits 8|4`, `Q4_KV`): rows of 256 values with a f16 scale per 32 (8-bit 272 bytes, 4-bit 144,
+f16 512). Per token ~13.9 KB (8-bit) / ~8 KB (4-bit) instead of ~24.6 KB: B580 Q2 at 96k 115 / 126 slots instead of
+95; server at 96k with 8-bit: 82.3 / 100.3 / 134.3 tok/s. Attention device time is the same in every format (~1.3 ms
+a token at 3.8k context, where the indexer's lists are on). Mean KL against llama.cpp (30 steps / 3.9k prompt): f16
+0.013 / 0.016, 8-bit 0.015 / 0.016, 4-bit 0.016 / 0.033. Recipes per card (8-bit where it leaves ~100+ slots, 4-bit
+where not): [cards-qwen4.tsv](cards-qwen4.tsv).
+
+Measuring: `Q4_KPROF=1` (device time between kernel groups, per step), `Q4_FTEST=1 Q4_FTEST_EXIT=1` (kernel
+microbenchmarks), `Q4_HOSTPROF=1` (host submit / wait / n-gram rows), `Q4_VCHECK=T` (checks of T forced tokens against
+single steps, with timing), `Q4_DACC=1` (MTP draft accuracy along a fixed greedy sequence: spec acceptance in
+`Q4_SPEC` runs depends on the text the run happens to generate). Warm the JIT once after every rebuild.
+
 ## Arc Pro B60: 128k coding-agent baseline
 
 Measured at revision `ceb2403` with oneAPI 2026.2 (`bmg_g21` AOT), Inkling-2-Mini UD-Q4_K_XL, full-VRAM weights, and 8-bit KV.

@@ -131,6 +131,10 @@ int main(int argc, char ** argv) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = 2048;
     cp.n_batch = cp.n_ubatch = 1024;
+    if (const char * e = getenv("INK_REF_CTX")) {  // long prompts: context and batch (one batch for the prompt)
+        cp.n_ctx = (uint32_t) atoi(e);
+        cp.n_batch = cp.n_ubatch = cp.n_ctx;
+    }
     cp.n_threads = cp.n_threads_batch = 6;
     cp.op_offload = false;
     cp.cb_eval = on_tensor;

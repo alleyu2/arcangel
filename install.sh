@@ -4,6 +4,7 @@
 #   ./install.sh                  interactive: detects the card, asks before changing anything
 #   ./install.sh --card b580 -y   non-interactive
 #   ./install.sh --list-cards
+#   ./install.sh --model qwen4    Qwen4-35B-A3B instead of Inkling 2 Mini (recipes in cards-qwen4.tsv)
 #
 # What it does (each step skips itself when already done, so re-running is safe):
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
@@ -24,6 +25,7 @@ UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 OPENCODE_JSON=${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json
 ONEAPI_ROOT=${ONEAPI_ROOT:-/opt/intel/oneapi}
 GGUF_REPO=unsloth/Inkling-2-Mini-GGUF
+QWEN4_REPO=unsloth/Qwen4-35B-A3B-GGUF
 BASE_REPO=thinkingmachines/Inkling-2-Mini
 # sha256 of the assets the server was validated with (both Apache-2.0, from $BASE_REPO)
 TOKENIZER_SHA=7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6
@@ -44,6 +46,7 @@ version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO/server/inkling_server.p
 
 route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 build_image=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
 dflash2=1
+family=inkling  # or qwen4 (--model qwen4)
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -53,10 +56,13 @@ Options:
   --card ID          card profile (see --list-cards); default: detected
   --setup vram|offload|dual  full-VRAM recipe (default), the offload recipe (needs ~32 GB of system RAM), or
                      the two-card recipe (EXPERIMENTAL: two of the same card, the model split across both)
+                     with --model qwen4: q2 or q4 (UD-Q2_K_XL / UD-Q4_K_XL, see cards-qwen4.tsv)
   --docker           run the engine in a container (compose.yaml), nothing but Docker installed on the host
   --build-image      Docker route: build the image from this checkout instead of pulling the published one
   --native           build and run natively (the default when Docker is not chosen)
   --model FILE       use a GGUF you already have instead of downloading
+  --model qwen4      install Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF) instead of Inkling 2 Mini; its experts
+                     stay in system RAM (Q2: 12.8 GiB, Q4: 20.4 GiB) with a hot-expert cache on the card
   --models-dir DIR   where to download models (default: $DATA/models)
   --ctx N            context length (default: the card's profile)
   --kv-bits 4|8      K/V cache precision (default: the card's profile)
@@ -79,7 +85,7 @@ while [ $# -gt 0 ]; do
     --docker) route=docker ;;
     --build-image) build_image=1 ;;
     --native) route=native ;;
-    --model) model=$2; shift ;;
+    --model) case $2 in qwen4|Qwen4) family=qwen4 ;; inkling) family=inkling ;; *) model=$2 ;; esac; shift ;;
     --models-dir) models_dir=$2; shift ;;
     --ctx) ctx=$2; shift ;;
     --kv-bits) kv=$2; shift ;;
@@ -97,6 +103,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+case ${model##*/} in Qwen4*|qwen4*) family=qwen4 ;; esac
 
 # ------------------------------------------------------------------------------------------------------
 # helpers
@@ -124,6 +132,32 @@ get_dflash2() {  # DIR: the DFlash2 draft model (config.json + model.safetensors
     mv "$f.part" "$f"
   done
 }
+qwen4_size() {  # FILE: its size on Hugging Face (0 when offline)
+  curl -fsSL "https://huggingface.co/api/models/$QWEN4_REPO/tree/main/UD-$quant" 2>/dev/null |
+    python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path'].endswith('/$1')),0))" 2>/dev/null || echo 0
+}
+qwen4_files() {  # DIR: both files of the Qwen4 quant in DIR (downloads what is missing; the second file, the n-gram
+  # table, is the same for every quant: an existing copy is linked instead of downloaded)
+  local dir=$1 f o sz
+  mkdir -p "$dir"
+  if [ ! -f "$dir/$gguf2_name" ]; then
+    for o in "$dir"/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf "$models_dir"/*/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf \
+             "$HOME"/.local/share/llama.cpp/models/*/Qwen4-35B-A3B-UD-*-00002-of-00002.gguf; do
+      [ -f "$o" ] && [ "$(stat -c %s "$o")" = 11520258240 ] || continue
+      cp --reflink=auto "$o" "$dir/$gguf2_name" 2>/dev/null || ln -f "$o" "$dir/$gguf2_name" 2>/dev/null || continue
+      ok "n-gram table: reused $o"
+      break
+    done
+  fi
+  for f in "$gguf_name" "$gguf2_name"; do
+    sz=$(qwen4_size "$f")
+    if [ -f "$dir/$f" ] && { [ "$sz" = 0 ] || [ "$(stat -c %s "$dir/$f")" = "$sz" ]; }; then continue; fi
+    echo "  downloading $f ($((sz >> 20)) MiB) to $dir (resumes if interrupted)"
+    curl -fL --retry 5 -C - -o "$dir/$f.part" "https://huggingface.co/$QWEN4_REPO/resolve/main/UD-$quant/$f" ||
+      die "download failed: run install.sh again to resume"
+    mv "$dir/$f.part" "$dir/$f"
+  done
+}
 ask() {  # ask "question" default(y/n) -> 0 for yes
   local a d=$2
   if [ $yes = 1 ]; then [ "$d" = y ]; return; fi
@@ -137,6 +171,21 @@ field() {  # field ID COLUMN
   profiles | awk -F'\t' -v id="$1" -v c="$2" '$1 == id { print $c }'
 }
 
+q4profiles() { grep -v '^#' "$REPO/cards-qwen4.tsv" | grep -v '^[[:space:]]*$'; }
+q4field() {  # q4field ID COLUMN (cards-qwen4.tsv)
+  q4profiles | awk -F'\t' -v id="$1" -v c="$2" '$1 == id { print $c }'
+}
+
+if [ "${list:-0}" = 1 ] && [ $family = qwen4 ]; then
+  printf '%-6s %-22s  %-26s  %s\n' card name "Q2 (--setup q2)" "Q4 (--setup q4)"
+  while IFS=$'\t' read -r id q2c q2k q2s q4c q4k q4s _; do
+    name=$(field "$id" 9)
+    if [ "$q2c" = - ]; then printf '%-6s %-22s  none yet (integrated GPU: its memory is the system'"'"'s)\n' "$id" "$name"; continue; fi
+    printf '%-6s %-22s  UD-Q2_K_XL %5dk %s-bit %-9s  UD-Q4_K_XL %5dk %s-bit %s\n' "$id" "$name" $((q2c / 1024)) "$q2k" "$q2s" \
+      $((q4c / 1024)) "$q4k" "$q4s"
+  done < <(q4profiles)
+  exit 0
+fi
 if [ "${list:-0}" = 1 ]; then
   printf '%-6s %-22s  %-34s  %s\n' card name "full VRAM (--setup vram)" "offload (--setup offload)"
   profiles | awk -F'\t' '{ where = $13 == "none" ? "nothing offloaded (shared memory)" : "experts of layers " $13 " in RAM"
@@ -193,7 +242,41 @@ fi
 [ -n "$(field "$card" 1)" ] || die "unknown card '$card' (see --list-cards)"
 chip=$(field "$card" 2); cname=$(field "$card" 9)
 mem_gib=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 + 0.5 }' /proc/meminfo 2>/dev/null || echo 0)
-if [ -z "$setup" ]; then
+if [ $family = qwen4 ]; then
+  [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
+    die "no Qwen4 recipe for the $cname yet (an integrated GPU: its memory is the system's, the expert cache would hold the experts twice)"
+  if [ -z "$setup" ]; then
+    setup=$(q4field "$card" 8)
+    if [ $yes = 0 ] && [ $build_only = 0 ]; then
+      echo
+      echo "  Qwen4-35B-A3B recipes for the $cname (experts in system RAM, a hot-expert cache on the card):"
+      printf '    1) Q2   UD-Q2_K_XL %5sk context, %s-bit cache   fastest; 12.8 GiB of experts in RAM, 32 GB of RAM recommended (%s)\n' \
+        $(( $(q4field "$card" 2) / 1024 )) "$(q4field "$card" 3)" "$(q4field "$card" 4)"
+      printf '    2) Q4   UD-Q4_K_XL %5sk context, %s-bit cache   better quality, slower; 20.4 GiB of experts in RAM, 48 GB recommended (%s)\n' \
+        $(( $(q4field "$card" 5) / 1024 )) "$(q4field "$card" 6)" "$(q4field "$card" 7)"
+      echo   "            (this machine has ${mem_gib} GB)"
+      def=1; [ "$setup" = q4 ] && def=2
+      read -r -p "  Which recipe? [$def] " pick
+      case ${pick:-$def} in 1) setup=q2 ;; 2) setup=q4 ;; *) die "no such choice: $pick" ;; esac
+    fi
+  fi
+  case $setup in
+    q2|vram) setup=q2; quant=Q2_K_XL; ctx=${ctx:-$(q4field "$card" 2)}; kv=${kv:-$(q4field "$card" 3)}; status=$(q4field "$card" 4); need_ram=20 ;;
+    q4) quant=Q4_K_XL; ctx=${ctx:-$(q4field "$card" 5)}; kv=${kv:-$(q4field "$card" 6)}; status=$(q4field "$card" 7); need_ram=28 ;;
+    *) die "with --model qwen4, --setup is q2 or q4" ;;
+  esac
+  [ "$mem_gib" -ge "$need_ram" ] || warn "the $setup recipe keeps its experts in pinned system RAM and wants >= $need_ram GB (this machine has ${mem_gib} GB)"
+  offload="" dflash2=0
+  [[ $kv =~ ^(4|8)$ ]] || die "--kv-bits must be 4 or 8"
+  [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 4096 ] || die "--ctx must be a number >= 4096"
+  gguf_name=Qwen4-35B-A3B-UD-$quant-00001-of-00002.gguf
+  gguf2_name=Qwen4-35B-A3B-UD-$quant-00002-of-00002.gguf
+  ok "$cname, Qwen4-35B-A3B $setup recipe: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip"
+  if [ "$status" = untested ]; then
+    warn "this recipe has not been run on a real $cname yet; the context comes from its memory size."
+    warn "If the server refuses to start or runs slowly, re-run with a smaller --ctx."
+  fi
+elif [ -z "$setup" ]; then
   if [ $yes = 1 ] || [ $build_only = 1 ]; then
     setup=vram
   else
@@ -225,6 +308,7 @@ if [ -z "$setup" ]; then
     esac
   fi
 fi
+if [ $family = inkling ]; then
 case $setup in
   vram)
     quant=$(field "$card" 4); status=$(field "$card" 7); offload=""
@@ -252,6 +336,7 @@ if [ "$status" = untested ]; then
   warn "this profile has not been run on $([ "$setup" = dual ] && echo "two real ${cname}s" || echo "a real $cname") yet; the numbers come from its memory size."
   warn "If the server refuses to start for lack of VRAM, re-run with a smaller --ctx or --kv-bits 4."
 fi
+fi  # family inkling
 if [ -n "$detected" ] && [ "$detected" != "$card" ]; then
   warn "the detected card is '$detected', not '$card'"
 fi
@@ -294,17 +379,26 @@ fi
 if [ $yes = 0 ] && [ $build_only = 0 ]; then
   have_model=""
   if [ -n "$model" ]; then have_model=$model; else
-    for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models"; do
+    for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models" "$models_dir/Qwen4-35B-A3B" \
+             "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B"; do
       [ -f "$d/$gguf_name" ] && { have_model=$d/$gguf_name; break; }
     done
   fi
   echo
   echo "${B}==> Plan${N}"
   echo "  release:   ArcAngel ${version:-?}, $channel$([ "$channel" = nightly ] && echo " (new features, some experimental; 'git checkout main' for the stable release)" || true)"
+  if [ $family = qwen4 ]; then
+    echo "  setup:     $cname, Qwen4-35B-A3B $setup: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, experts in system RAM + a hot-expert cache"
+  else
   echo "  setup:     $([ "$setup" = dual ] && echo "2x " || true)$cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}$([ "$setup" = dual ] && echo ", split across both cards (EXPERIMENTAL)" || true)"
+  fi
   echo "  runs:      $([ "$route" = docker ] && echo "in Docker (compose.yaml, settings in $REPO/.env)" || echo natively)"
   if [ -n "$have_model" ]; then
     echo "  model:     use $have_model"
+  elif [ $family = qwen4 ]; then
+    sz=$(qwen4_size "$gguf_name")
+    echo "  model:     download $gguf_name ($(awk -v b="$sz" 'BEGIN { printf "%.1f", b / 1e9 }') GB) and the shared n-gram table"
+    echo "             (11.5 GB, reused if another Qwen4 quant has it) to $models_dir/Qwen4-35B-A3B"
   else
     sz=$(curl -fsSL "https://huggingface.co/api/models/$GGUF_REPO/tree/main" 2>/dev/null |
          python3 -c "import json,sys; print(next((f.get('size',0) for f in json.load(sys.stdin) if f['path']=='$gguf_name'),0))" 2>/dev/null || echo 0)
@@ -580,10 +674,24 @@ fetch_asset() {  # NAME SHA
   fi
   mv "$f.part" "$f"
 }
+if [ $family = qwen4 ]; then
+  assets=""  # the server builds Qwen4's tokenizer and chat template from the GGUF
+  if [ -z "$model" ]; then
+    for d in "$models_dir/Qwen4-35B-A3B" "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B" "$models_dir" "$HOME/models"; do
+      if [ -f "$d/$gguf_name" ]; then model=$d/$gguf_name; break; fi
+    done
+  fi
+  [ -n "$model" ] || model=$models_dir/Qwen4-35B-A3B/$gguf_name
+  [ -f "$model" ] || ask "Download Qwen4-35B-A3B UD-$quant now?" y || die "nothing downloaded; pass --model FILE to use your own copy"
+  qwen4_files "$(dirname "$model")"
+  ok "$model"
+else
 fetch_asset tokenizer.json $TOKENIZER_SHA
 fetch_asset chat_template.jinja "$(<"$REPO/server/chat_template.sha256")"
 ok "tokenizer and chat template ($assets)"
+fi
 
+if [ $family = inkling ]; then
 if [ -z "$model" ]; then
   # reuse a copy that is already on disk (llama.cpp's model folder, the Hugging Face cache, models_dir)
   for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models" "$HOME/.cache/llama.cpp"; do
@@ -613,6 +721,7 @@ else
   [ "$size" -gt 0 ] && [ "$(stat -c %s "$model")" != "$size" ] && die "download incomplete: run install.sh again to resume"
   ok "$model"
 fi
+fi  # inkling model
 
 # the DFlash2 draft model, for speculative decoding
 if [ $dflash2 = 1 ]; then
@@ -645,6 +754,16 @@ fi
 
 # check the formats and the card's memory against the model (reads the header, moves ~64 MiB through the GPU)
 export LD_LIBRARY_PATH=$ONEAPI_ROOT/compiler/latest/lib:$ONEAPI_ROOT/tbb/latest/lib:$ONEAPI_ROOT/umf/latest/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+if [ $family = qwen4 ]; then
+  python3 - "$quant" "$ctx" "$kv" <<'PY' || true
+import sys
+quant, ctx, bits = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+w, slot = (2.32, 0.0514) if quant == "Q2_K_XL" else (2.64, 0.0799)
+kv = ctx * (13.9e3 if bits == 8 else 8.0e3) / 2**30
+print(f"  in VRAM: weights {w:.1f} GiB, {bits}-bit K/V cache {kv:.1f} GiB, buffers and margin ~1 GiB; the rest holds the hot-expert")
+print(f"  cache ({slot * 1024:.0f} MB a slot; the server log's 'hot-expert cache N of 256' line shows how many fit)")
+PY
+else
 probe=$(INK_OFFLOAD=$offload "$build/ink-probe" "$model" 2>&1) || {
   echo "$probe" | tail -5 | sed 's/^/    /'
   die "ink-probe failed: unsupported model file or no usable GPU (see above)"
@@ -676,6 +795,7 @@ if m:
               " (it frees its memory when stopped); otherwise close other GPU programs, or re-run with a smaller"
               " --ctx or --kv-bits 4")
 PY
+fi  # probe
 
 # ------------------------------------------------------------------------------------------------------
 step "5/6 Configuration and service"
@@ -685,7 +805,7 @@ cat > "$CONF_DIR/arcangel.env" <<EOF
 # ArcAngel settings, read by $REPO/server/run.sh. Written by install.sh; edit freely.
 ARCANGEL_CARD=$card
 ARCANGEL_MODEL=$model
-ARCANGEL_ASSETS=$assets
+$([ $family = qwen4 ] && echo "# Qwen4-35B-A3B: tokenizer and chat template come from the GGUF (ARCANGEL_ASSETS stays unset); drafts from its MTP block" || echo "ARCANGEL_ASSETS=$assets")
 ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
 ARCANGEL_SETUP=$setup
@@ -711,7 +831,7 @@ if [ $service = 1 ] && have systemctl; then
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/arcangel.service" <<EOF
 [Unit]
-Description=ArcAngel: Inkling 2 Mini on Intel Arc, OpenAI API on 127.0.0.1:$port
+Description=ArcAngel: $([ $family = qwen4 ] && echo "Qwen4-35B-A3B" || echo "Inkling 2 Mini") on Intel Arc, OpenAI API on 127.0.0.1:$port
 # Not started at login unless you enable it: it holds most of the card's memory while running.
 
 [Service]
@@ -739,12 +859,22 @@ fi  # native route
 # ARCANGEL_DFLASH2) are set.
 if [ "$route" = docker ]; then
 step "2/6 Model"
-if [ -z "$model" ]; then
+if [ $family = qwen4 ]; then
+  if [ -z "$model" ]; then
+    for d in "$models_dir/Qwen4-35B-A3B" "$HOME/.local/share/llama.cpp/models/Qwen4-35B-A3B" "$models_dir" "$HOME/models"; do
+      [ -f "$d/$gguf_name" ] && { model=$d/$gguf_name; break; }
+    done
+  fi
+  [ -n "$model" ] || model=$models_dir/Qwen4-35B-A3B/$gguf_name
+  qwen4_files "$(dirname "$model")"
+  ok "$model"
+elif [ -z "$model" ]; then
   for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models"; do
     [ -f "$d/$gguf_name" ] && { model=$d/$gguf_name; break; }
   done
 fi
-if [ -n "$model" ]; then
+if [ $family = qwen4 ]; then :
+elif [ -n "$model" ]; then
   [ -f "$model" ] || die "no such file: $model"
   ok "using $model"
 else
@@ -798,6 +928,8 @@ if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_T
 set_env ARCANGEL_SPEC copy
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
 if [ "$setup" = dual ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
+# Qwen4: the server writes the tokenizer and chat template it builds from the GGUF to $XDG_CACHE_HOME/arcangel
+[ $family = qwen4 ] && set_env XDG_CACHE_HOME /tmp
 grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2|ARCANGEL_TP)=' "$REPO/.env" | sed 's/^/    /'
 
 step "4/6 Image"
@@ -805,6 +937,10 @@ step "4/6 Image"
 # compose.yaml runs whatever is tagged "arcangel", so a pulled image is tagged that way. Building here is the
 # fallback (offline, image not published or not public yet) and what --build-image asks for (a modified checkout).
 pulled=0
+if [ $family = qwen4 ] && [ $build_image = 0 ]; then
+  warn "Qwen4 needs an image with the Qwen4 engine: building it from this checkout"
+  build_image=1
+fi
 if [ $build_image = 0 ]; then
   echo "  pulling $IMAGE"
   if docker pull -q "$IMAGE" >/dev/null 2>&1 && docker tag "$IMAGE" arcangel; then
@@ -862,9 +998,10 @@ if [ $opencode = 1 ] && { [ -f "$OPENCODE_JSON" ] || have opencode; }; then
   if ask "Add ArcAngel to opencode ($OPENCODE_JSON)?" y; then
     mkdir -p "$(dirname "$OPENCODE_JSON")"
     [ -f "$OPENCODE_JSON" ] && cp "$OPENCODE_JSON" "$OPENCODE_JSON.bak-arcangel"
-    if python3 - "$OPENCODE_JSON" "$port" "$ctx" "$cname" "$quant" <<'EOF'
+    if python3 - "$OPENCODE_JSON" "$port" "$ctx" "$cname" "$quant" "$family" <<'EOF'
 import json, sys
-path, port, ctx, card, quant = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+path, port, ctx, card, quant, family = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
+mid, mname = ("qwen4-35b-a3b", "Qwen4-35B-A3B") if family == "qwen4" else ("inkling-2-mini", "Inkling 2 Mini")
 try:
     cfg = json.load(open(path))
 except FileNotFoundError:
@@ -873,15 +1010,15 @@ cfg.setdefault("provider", {})["arcangel"] = {
     "npm": "@ai-sdk/openai-compatible",
     "name": "ArcAngel",
     "options": {"baseURL": f"http://127.0.0.1:{port}/v1"},
-    "models": {"inkling-2-mini": {
-        "name": f"Inkling 2 Mini (ArcAngel, {quant}, {ctx // 1024}k)",
+    "models": {mid: {
+        "name": f"{mname} (ArcAngel, {quant}, {ctx // 1024}k)",
         "tool_call": True, "reasoning": True,
         "limit": {"context": ctx, "output": min(32768, ctx // 3)}}},
 }
 json.dump(cfg, open(path, "w"), indent=2)
 EOF
     then
-      ok "provider 'arcangel', model arcangel/inkling-2-mini (backup: $OPENCODE_JSON.bak-arcangel)"
+      ok "provider 'arcangel', model arcangel/$([ $family = qwen4 ] && echo qwen4-35b-a3b || echo inkling-2-mini) (backup: $OPENCODE_JSON.bak-arcangel)"
     else
       warn "could not edit $OPENCODE_JSON (comments in it?): add the provider by hand, see README.md"
     fi
@@ -919,7 +1056,11 @@ fi
 
 echo
 echo "${B}Done.${N} ArcAngel: $cname, $setup setup, $gguf_name, $((ctx / 1024))k context."
+if [ $family = qwen4 ]; then
+  echo "  switch:      ./install.sh --model qwen4 --card $card --setup $([ $setup = q2 ] && echo q4 || echo q2)$([ "$route" = docker ] && echo " --docker")"
+else
 echo "  switch:      ./install.sh --card $card --setup $([ $setup = vram ] && echo offload || echo vram)$([ "$route" = docker ] && echo " --docker")"
+fi
 [ "$setup" != dual ] || echo "  two cards:   EXPERIMENTAL; please report how it runs (journalctl --user -u arcangel: the 'tensor parallel' line, tok/s)"
 if [ "$route" = docker ]; then
   echo "  docker:      settings in $REPO/.env (compose.yaml); logs: docker compose --project-directory $REPO logs -f"
@@ -932,5 +1073,5 @@ elif [ "$route" = docker ]; then
 else
   echo "  start:       $REPO/server/run.sh"
 fi
-echo "  API:         http://127.0.0.1:$port/v1 (model name: inkling-2-mini)"
+echo "  API:         http://127.0.0.1:$port/v1 (model name: $([ $family = qwen4 ] && echo qwen4-35b-a3b || echo inkling-2-mini))"
 echo "  settings:    $CONF_DIR/arcangel.env"

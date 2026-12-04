@@ -439,6 +439,11 @@ uint64_t shard_bytes(const GgufTensor & t, const Hparams & h, Shard s) {
 }
 }  // namespace
 
+W load_weight(sycl::queue & q, const GgufTensor * t, const std::string & name, uint64_t & total,
+              std::vector<void *> & allocs, bool repack, bool host) {
+    return load_impl(q, t, name, true, total, allocs, repack, host, nullptr);
+}
+
 Schedule make_schedule(const Hparams & h) { return make_schedule_impl(h); }
 
 GgufTensor shard_tensor(const GgufTensor & t, const Hparams & h, Shard s, std::vector<uint8_t> & buf) {

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/arcangel-dark.svg">
-    <img src="docs/brand/arcangel-light.svg" alt="ArcAngel" width="760">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/arcangel-banner-dark.png">
+    <img src="docs/brand/arcangel-banner-light.png" alt="ArcAngel, an open-source project by Enpora" width="860">
   </picture>
 </p>
 
@@ -10,8 +10,7 @@
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
-  <a href="#performance">Performance</a> ·
-  <a href="#supported-gpus">GPUs</a> ·
+  <a href="#models">Models</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#documentation">Docs</a>
 </p>
@@ -23,13 +22,14 @@
   <a href="https://enpora.ai"><img alt="by Enpora" src="https://img.shields.io/badge/by-Enpora-e2d9cb?labelColor=08080c"></a>
 </p>
 
-**Free, open source, and fully local.** ArcAngel currently runs
-[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), a strong coding model, on Intel Xe2
-GPUs: the Arc B570 and B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an
-OpenAI-compatible API that [opencode](https://opencode.ai) and other coding agents use directly.
+**Free, open source, and fully local.** ArcAngel runs
+[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (nightly), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
+B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
+API that [opencode](https://opencode.ai) and other coding agents use directly.
 
-- **Fast.** ~140 tok/s writing new code on an Arc B580, ~250 when rewriting files, ~90 tok/s with 90k tokens of
-  context. About four times llama.cpp's generation speed on the same card, and eight times its prompt speed.
+- **Fast.** Inkling 2 Mini on an Arc B580: ~135 tok/s writing new code, ~270 rewriting files, ~80 with 90k tokens of
+  context. About four times llama.cpp's generation speed on the same card, and seven times its prompt speed.
 - **Long context.** 96k tokens on a 12 GB card; up to 1M on the Pro cards.
 - **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
   quantization or more context.
@@ -50,22 +50,39 @@ service. Then pick **Inkling 2 Mini (ArcAngel)** in opencode.
 Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md). Containers:
 [docs/docker.md](docs/docker.md) (`ghcr.io/itstxl/arcangel`).
 
-## Performance
+## Models
 
-Arc B580 (12 GB), full VRAM, 96k context, the default setup, through the server. llama.cpp (Vulkan, with its
-DSpark draft model) on the same card and model.
+One install per model: `./install.sh` for Inkling 2 Mini, `./install.sh --model qwen4` for Qwen4-35B-A3B. Each card
+has its own recipes (quantization, context, K/V cache); the installer picks them for the detected card. Numbers below:
+Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (nightly). Short answer, new code and
+file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
+at temperature 1, mean of two seeds.
+
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="" width="26" height="26"> Inkling 2 Mini <sub>Thinking Machines Lab</sub>
+
+A mixture of experts (128 experts, 8 per token) built for coding agents. Everything in VRAM by default, with copy
+drafting and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model; ~135 tok/s new code,
+~270 rewriting a file, prompt reading up to ~2,500 tok/s on a B580.
+
+<details>
+<summary><b>Performance and recipes</b></summary>
+
+UD-Q2_K_XL, 96k context, 4-bit K/V cache. llama.cpp (Vulkan, with its DSpark draft model) on the same card and model.
 
 | | ArcAngel | llama.cpp |
 |---|---|---|
-| New code, short context / rewriting a file | **141 / 251 tok/s** | 33-38 tok/s |
-| New code at 30k / 90k of context | **96 / 93 tok/s** | ~18 / does not fit |
-| Prompt reading at 4k / 90k | **1,843 / 1,356 tok/s** | ~225 / does not fit |
+| Short answer (prose) | **140 tok/s** | |
+| New code, short context (1,200 tokens) | **135 tok/s** | 33-38 tok/s |
+| Rewriting a file (2,400 tokens) | **272 tok/s** | |
+| New code after 4k / 30k / 90k of source files | **117 / 95 / 78 tok/s** | ~18 at 30k / does not fit at 90k |
+| Prompt reading at 4k / 30k / 90k | **1,616 / 1,614 / 1,268 tok/s** | ~225 at 4k / does not fit at 90k |
 
-Speculative decoding (copy drafting and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft
-model) is on by default and leaves the output unchanged: HumanEval / HumanEval+ score 94.5% / 90.2% with it.
-Offload setup, other cards and the accuracy checks: [docs/benchmarks.md](docs/benchmarks.md).
+Prompt reading uses what VRAM is left after the weights, the K/V cache and the drafter: with more room (a smaller
+context, no drafter, or a larger card) it reaches ~2,500 tok/s.
 
-## Supported GPUs
+Speculative decoding (copy drafting and DFlash2) is on by default and leaves the output unchanged: HumanEval /
+HumanEval+ score 94.5% / 90.2% with it. Offload setup, other cards and the accuracy checks:
+[docs/benchmarks.md](docs/benchmarks.md).
 
 | GPU | Memory | Full VRAM | Offload | Tested |
 |---|---|---|---|---|
@@ -83,6 +100,44 @@ CPU alongside the GPU (needs ~32 GB of RAM); on Lunar Lake, whose GPU shares the
 quant with more context instead. Two of the same card can split the model between them
 (experimental). Recipes: [cards.tsv](cards.tsv).
 
+</details>
+
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="" width="26" height="26"> Qwen4-35B-A3B <sub>Qwen</sub> &nbsp;·&nbsp; nightly
+
+A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
+and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
+cache on the card, so every card runs both recipes; ~107 tok/s new code on a B580. `./install.sh --model qwen4`;
+API model `qwen4-35b-a3b`.
+
+<details>
+<summary><b>Performance and recipes</b></summary>
+
+96k context, MTP drafting + copy drafting. Q2: UD-Q2_K_XL, 8-bit K/V cache; Q4: UD-Q4_K_XL, 4-bit K/V cache (on a
+12 GB card ~87 of its 256 experts a layer fit the card's cache, so Q4 is the quality option at about half the speed;
+larger cards keep more of them).
+
+| | Q2 | Q4 |
+|---|---|---|
+| Short answer (prose) | **83 tok/s** | 49 tok/s |
+| New code, short context (1,200 tokens) | **107 tok/s** | 52 tok/s |
+| Rewriting a file (1,600 tokens) | **148 tok/s** | 68 tok/s |
+| New code after 4k / 30k / 90k of source files | **77 / 73 / 70 tok/s** | 45 / 43 / 39 tok/s |
+| Prompt reading at 4k / 30k / 90k | **1,306 / 1,292 / 1,258 tok/s** | 1,039 / 1,042 / 1,011 tok/s |
+
+| GPU | Memory | Q2 (`--setup q2`) | Q4 (`--setup q4`) | Tested |
+|---|---|---|---|---|
+| Arc B570 | 10 GB | UD-Q2_K_XL, 64k, 4-bit K/V | UD-Q4_K_XL, 32k, 4-bit | not yet |
+| **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 8-bit | UD-Q4_K_XL, 96k, 4-bit | both |
+| Arc Pro B50 | 16 GB | UD-Q2_K_XL, 384k, 8-bit | UD-Q4_K_XL, 192k, 8-bit | not yet |
+| Arc Pro B60 | 24 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 768k, 8-bit | not yet |
+| Arc Pro B70 | 32 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 1M, 8-bit | not yet |
+
+System RAM for the experts and the n-gram table: 32 GB for Q2, 48 GB recommended for Q4. Each recipe uses an 8-bit
+K/V cache where the card can spare the memory and 4-bit where it cannot (the cache of experts gets the rest). Lunar
+Lake has no Qwen4 recipe yet. Recipes: [cards-qwen4.tsv](cards-qwen4.tsv); details: [docs/qwen4.md](docs/qwen4.md).
+
+</details>
+
 ## Usage
 
 ```sh
@@ -90,13 +145,14 @@ systemctl --user start arcangel     # or in the foreground: server/run.sh
 journalctl --user -u arcangel -f    # logs
 ```
 
-The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, localhost only). Settings, conversation
+The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, or `qwen4-35b-a3b`; localhost only). Settings, conversation
 caching and two cards: [docs/usage.md](docs/usage.md).
 
 ## How it works
 
-The current model, Inkling 2 Mini, is a mixture of experts (128 experts, 8 per token) whose 24 layers run as
-48 visits. ArcAngel is SYCL C++ on Level Zero, with kernels tuned to each model it runs:
+Inkling 2 Mini is a mixture of experts (128 experts, 8 per token) whose 24 layers run as 48 visits; Qwen4-35B-A3B
+has its own engine (hybrid attention, hyper-connections, experts streamed from system RAM). ArcAngel is SYCL C++ on
+Level Zero, with kernels tuned to each model it runs:
 
 - **Per-format kernels** for every weight format in the model's quantizations, bit-exact with ggml, repacked
   at load into GPU-friendly layouts.

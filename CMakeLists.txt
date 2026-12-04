@@ -92,7 +92,7 @@ endif()
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+target_sources(inkcore PRIVATE src/qwen4.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -122,6 +122,12 @@ if(INK_LLAMA_TESTS)
   target_link_libraries(gguf-retype PRIVATE ${_llama_libs})
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
+
+add_executable(bench-qwen4 tools/bench_qwen4.cpp)
+target_link_libraries(bench-qwen4 PRIVATE inkcore)
+
+add_executable(test-qwen4 tests/test_qwen4.cpp)
+target_link_libraries(test-qwen4 PRIVATE inkcore)
 
 add_executable(test-tp tests/test_tp.cpp)
 target_link_libraries(test-tp PRIVATE inkcore)
