@@ -247,6 +247,16 @@ mem_gib=$(awk '/MemTotal/ { printf "%d", $2 / 1048576 + 0.5 }' /proc/meminfo 2>/
 if [ $family = qwen4 ]; then
   [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
     die "no Qwen4 recipe for the $cname yet (an integrated GPU: its memory is the system's, the expert cache would hold the experts twice)"
+  user_model=""
+  if [ -n "$model" ]; then  # your own copy: its quant picks the recipe, nothing is downloaded
+    user_model=$model
+    case ${model##*/} in
+      *Q2_K_XL*) [ -n "$setup" ] || setup=q2 ;;
+      *Q4_K_XL*) [ -n "$setup" ] || setup=q4 ;;
+    esac
+    [[ ${model##*/} == *-00001-of-00002.gguf ]] || die "--model: give the first file of the Qwen4 GGUF (*-00001-of-00002.gguf)"
+    [ -f "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" ] || die "--model: the second file (${model##*/} with -00002-of-00002) must be next to it"
+  fi
   if [ -z "$setup" ]; then
     setup=$(q4field "$card" 8)
     if [ $yes = 0 ] && [ $build_only = 0 ]; then
@@ -273,6 +283,10 @@ if [ $family = qwen4 ]; then
   [[ $ctx =~ ^[0-9]+$ ]] && [ "$ctx" -ge 4096 ] || die "--ctx must be a number >= 4096"
   gguf_name=Qwen4-35B-A3B-UD-$quant-00001-of-00002.gguf
   gguf2_name=Qwen4-35B-A3B-UD-$quant-00002-of-00002.gguf
+  if [ -n "$user_model" ]; then
+    gguf_name=${user_model##*/}
+    gguf2_name=${gguf_name%-00001-of-00002.gguf}-00002-of-00002.gguf
+  fi
   ok "$cname, Qwen4-35B-A3B $setup recipe: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip"
   if [ "$status" = untested ]; then
     warn "this recipe has not been run on a real $cname yet; the context comes from its memory size."
@@ -684,9 +698,13 @@ if [ $family = qwen4 ]; then
     done
   fi
   [ -n "$model" ] || model=$models_dir/Qwen4-35B-A3B/$gguf_name
-  [ -f "$model" ] || ask "Download Qwen4-35B-A3B UD-$quant now?" y || die "nothing downloaded; pass --model FILE to use your own copy"
-  qwen4_files "$(dirname "$model")"
-  ok "$model"
+  if [ -n "$user_model" ]; then
+    ok "using $model"
+  else
+    [ -f "$model" ] || ask "Download Qwen4-35B-A3B UD-$quant now?" y || die "nothing downloaded; pass --model FILE to use your own copy"
+    qwen4_files "$(dirname "$model")"
+    ok "$model"
+  fi
 else
 fetch_asset tokenizer.json $TOKENIZER_SHA
 fetch_asset chat_template.jinja "$(<"$REPO/server/chat_template.sha256")"
@@ -868,7 +886,7 @@ if [ $family = qwen4 ]; then
     done
   fi
   [ -n "$model" ] || model=$models_dir/Qwen4-35B-A3B/$gguf_name
-  qwen4_files "$(dirname "$model")"
+  [ -n "$user_model" ] || qwen4_files "$(dirname "$model")"
   ok "$model"
 elif [ -z "$model" ]; then
   for d in "$models_dir" "$HOME/.local/share/llama.cpp/models" "$HOME/models"; do

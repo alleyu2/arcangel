@@ -18,6 +18,8 @@ import os
 import re
 import select
 import socket
+import struct
+import tempfile
 import sys
 import threading
 import time
@@ -369,7 +371,7 @@ def gguf_arch(path):
 
 
 def load_template_qwen4(path):
-    """The Qwen4 template as the GGUF carries it (qwen4_assets.py); rendered in the same sandbox."""
+    """The Qwen4 template as the GGUF carries it (qwen4_assets); rendered in the same sandbox."""
     src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", Path(path).read_text(encoding="utf-8"))
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.globals = {"namespace": env.globals["namespace"], "raise_exception": _raise}
@@ -378,16 +380,89 @@ def load_template_qwen4(path):
     return env.from_string(src)
 
 
+# Qwen4: tokenizer.json (byte-level BPE, llama.cpp's "qwen4" pre-tokenizer: the Qwen3.5 split, whole-word vocabulary
+# hits before merges) and chat_template.jinja come from the model's own GGUF metadata
+QWEN4_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
+               r"|\s+(?!\S)|\s+")
+_GGUF_T = {0: ('B', 1), 1: ('b', 1), 2: ('H', 2), 3: ('h', 2), 4: ('I', 4), 5: ('i', 4), 6: ('f', 4), 7: ('?', 1),
+           10: ('Q', 8), 11: ('q', 8), 12: ('d', 8)}
+
+
+def gguf_meta(path, want):
+    """The metadata keys in `want` of a GGUF file."""
+    out = {}
+    with open(path, 'rb') as f:
+        def rd(fmt, n):
+            return struct.unpack('<' + fmt, f.read(n))[0]
+
+        def rstr():
+            return f.read(rd('Q', 8)).decode('utf-8', 'surrogatepass')
+
+        def rval(t):
+            if t == 8:
+                return rstr()
+            if t == 9:
+                at, n = rd('I', 4), rd('Q', 8)
+                return [rval(at) for _ in range(n)]
+            fmt, n = _GGUF_T[t]
+            return rd(fmt, n)
+
+        if f.read(4) != b'GGUF':
+            raise ValueError(f"{path}: not a GGUF file")
+        rd('I', 4)
+        rd('Q', 8)
+        nkv = rd('Q', 8)
+        for _ in range(nkv):
+            k = rstr()
+            v = rval(rd('I', 4))
+            if k in want:
+                out[k] = v
+    return out
+
+
+def build_qwen4_assets(gguf, out):
+    meta = gguf_meta(gguf, {"tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens", "tokenizer.ggml.token_type",
+                            "tokenizer.ggml.merges", "tokenizer.chat_template"})
+    if meta.get("tokenizer.ggml.model") != "gpt2" or meta.get("tokenizer.ggml.pre") != "qwen4":
+        raise ValueError("expected a gpt2 / qwen4 tokenizer in the GGUF")
+    toks, types, merges = meta["tokenizer.ggml.tokens"], meta["tokenizer.ggml.token_type"], meta["tokenizer.ggml.merges"]
+    added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
+              "special": True} for i, (t, ty) in enumerate(zip(toks, types)) if ty in (3, 4)]
+    tj = {
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": QWEN4_SPLIT}, "behavior": "Isolated", "invert": False},
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
+        "post_processor": None,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                  "fuse_unk": False, "byte_fallback": False, "ignore_merges": True,
+                  "vocab": {t: i for i, t in enumerate(toks)}, "merges": [m.split(" ", 1) for m in merges]},
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "tokenizer.json").write_text(json.dumps(tj, ensure_ascii=False), encoding="utf-8")
+    (out / "chat_template.jinja").write_text(meta["tokenizer.chat_template"], encoding="utf-8")
+
+
 def qwen4_assets(model):
-    """tokenizer.json and chat_template.jinja for a Qwen4 GGUF, built from its metadata once (cached by file)."""
-    sys.path.insert(0, str(HERE))
-    import qwen4_assets as qa
+    """tokenizer.json and chat_template.jinja for a Qwen4 GGUF, built from its metadata once (cached by file) in
+    $XDG_CACHE_HOME/arcangel (else ~/.cache/arcangel; the temporary directory when neither is writable, e.g. in a
+    container)."""
     st = os.stat(model)
     key = hashlib.sha256(f"{Path(model).resolve()}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()[:16]
-    out = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "arcangel" / f"qwen4-{key}"
-    if not ((out / "tokenizer.json").exists() and (out / "chat_template.jinja").exists()):
-        qa.build(model, out)
-    return out
+    bases = [Path(os.environ["XDG_CACHE_HOME"])] if os.environ.get("XDG_CACHE_HOME") else []
+    bases += [Path.home() / ".cache", Path(tempfile.gettempdir())]
+    err = None
+    for base in bases:
+        out = base / "arcangel" / f"qwen4-{key}"
+        if (out / "tokenizer.json").exists() and (out / "chat_template.jinja").exists():
+            return out
+        try:
+            build_qwen4_assets(model, out)
+            return out
+        except OSError as e:  # not writable: the next place
+            err = e
+    raise RuntimeError(f"could not write the Qwen4 tokenizer and chat template: {err}")
 
 
 def normalise_messages(messages):
@@ -708,6 +783,8 @@ class Qwen4Parser:
 # HTTP
 
 class Server:
+    qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
+
     def __init__(self, args):
         self.args = args
         self.qwen4 = gguf_arch(args.model) == "qwen4exp"

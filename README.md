@@ -24,7 +24,7 @@
 
 **Free, open source, and fully local.** ArcAngel runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (nightly), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
 B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
@@ -59,7 +59,9 @@ Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (n
 file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
 at temperature 1, mean of two seeds.
 
-### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="" width="26" height="26"> Inkling 2 Mini <sub>Thinking Machines Lab</sub>
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/680a76de1b8d08640089fab0/r60-JyW_pv4llgjEyDYj9.png" alt="" width="24" height="24"> Inkling 2 Mini
+
+**by Thinking Machines Lab** · `./install.sh` · API model `inkling-2-mini`
 
 A mixture of experts (128 experts, 8 per token) built for coding agents. Everything in VRAM by default, with copy
 drafting and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model; ~135 tok/s new code,
@@ -103,12 +105,13 @@ quant with more context instead. Two of the same card can split the model betwee
 
 </details>
 
-### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="" width="26" height="26"> Qwen4-35B-A3B <sub>Qwen</sub> &nbsp;·&nbsp; nightly
+### <img src="https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg" alt="" width="24" height="24"> Qwen4-35B-A3B
+
+**by Qwen** · `./install.sh --model qwen4` · API model `qwen4-35b-a3b`
 
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
-cache on the card, so every card runs both recipes; ~107 tok/s new code on a B580. `./install.sh --model qwen4`;
-API model `qwen4-35b-a3b`.
+cache on the card, so every card runs both recipes; ~107 tok/s new code on a B580.
 
 <details>
 <summary><b>Performance and recipes</b></summary>
