@@ -29,7 +29,7 @@ B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake lapt
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
 - **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~107 with
-  Qwen4-35B-A3B; about four times llama.cpp's generation speed on the same card, and seven times its prompt speed.
+  Qwen4-35B-A3B; 3.5-6.5x llama.cpp's generation speed on the same card, and 4-7x its prompt speed.
 - **Long context.** 96k tokens on a 12 GB card; up to 1M on the Pro cards.
 - **Recipes per card.** Each model gets a recipe for each card's memory: everything in VRAM for speed, or experts in
   system RAM for a better quantization or more context.
@@ -43,19 +43,19 @@ git clone https://github.com/itstxl/arcangel && cd arcangel
 ./install.sh
 ```
 
-It detects your card, asks which setup you want, shows a plan, and after one confirmation installs the GPU
-runtime if needed, downloads the right model, builds the engine for your card and starts the `arcangel`
-service. `./install.sh --model qwen4` installs Qwen4-35B-A3B instead. Then pick the model in opencode (**Inkling 2
-Mini (ArcAngel)** or **Qwen4-35B-A3B (ArcAngel)**).
+It detects your card, asks which model (Inkling 2 Mini or Qwen4-35B-A3B) and which setup you want, shows a plan, and
+after one confirmation installs the GPU runtime if needed, downloads the right model, builds the engine for your card
+and starts the `arcangel` service. Then pick the model in opencode (**Inkling 2 Mini (ArcAngel)** or
+**Qwen4-35B-A3B (ArcAngel)**).
 
 Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md). Containers:
 [docs/docker.md](docs/docker.md) (`ghcr.io/itstxl/arcangel`).
 
 ## Models
 
-One install per model: `./install.sh` for Inkling 2 Mini, `./install.sh --model qwen4` for Qwen4-35B-A3B. Each card
+One install per model: `./install.sh` asks which (`--model inkling` / `--model qwen4` choose directly). Each card
 has its own recipes (quantization, context, K/V cache); the installer picks them for the detected card. Numbers below:
-Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (nightly). Short answer, new code and
+Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (v1.2). Short answer, new code and
 file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
 at temperature 1, mean of two seeds.
 
@@ -120,13 +120,16 @@ cache on the card, so every card runs both recipes; ~107 tok/s new code on a B58
 12 GB card ~87 of its 256 experts a layer fit the card's cache, so Q4 is the quality option at about half the speed;
 larger cards keep more of them).
 
-| | Q2 | Q4 |
-|---|---|---|
-| Short answer (prose) | **83 tok/s** | 49 tok/s |
-| New code, short context (1,200 tokens) | **107 tok/s** | 52 tok/s |
-| Rewriting a file (1,600 tokens) | **148 tok/s** | 68 tok/s |
-| New code after 4k / 30k / 90k of source files | **77 / 73 / 70 tok/s** | 45 / 43 / 39 tok/s |
-| Prompt reading at 4k / 30k / 90k | **1,306 / 1,292 / 1,258 tok/s** | 1,039 / 1,042 / 1,011 tok/s |
+| | Q2 | Q4 | llama.cpp, Q2 |
+|---|---|---|---|
+| Short answer (prose) | **83 tok/s** | 49 tok/s | 23 tok/s |
+| New code, short context (1,200 tokens) | **107 tok/s** | 52 tok/s | 23 tok/s |
+| Rewriting a file (1,600 tokens) | **148 tok/s** | 68 tok/s | 23 tok/s |
+| New code after 4k / 30k / 90k of source files | **77 / 73 / 70 tok/s** | 45 / 43 / 39 tok/s | 22 at 4k / 1.8 at 30k |
+| Prompt reading at 4k / 30k / 90k | **1,306 / 1,292 / 1,258 tok/s** | 1,039 / 1,042 / 1,011 tok/s | 307 at 4k / 38 at 30k |
+
+llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
+that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).
 
 | GPU | Memory | Q2 (`--setup q2`) | Q4 (`--setup q4`) | Tested |
 |---|---|---|---|---|

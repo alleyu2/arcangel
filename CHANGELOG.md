@@ -14,7 +14,64 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
-## Unreleased (nightly)
+## v1.2.0
+
+Released 2026-12-04.
+
+**Qwen4-35B-A3B joins Inkling 2 Mini, and Inkling 2 Mini is much faster.** Arc B580 (12 GB), the default recipes,
+through the server; llama.cpp (Vulkan) on the same card, model and quant.
+
+Qwen4-35B-A3B (UD-Q2_K_XL, 96k context, 8-bit K/V; llama.cpp with its experts of 16 layers in system RAM, the least
+that loads, no drafting):
+
+| | ArcAngel v1.2 | llama.cpp |
+|---|---|---|
+| Short answer | **83 tok/s** | 23 tok/s (3.5x) |
+| New code | **107 tok/s** | 23 tok/s (4.6x) |
+| Rewriting a file | **148 tok/s** | 23 tok/s (6.5x) |
+| New code after 4k / 30k / 90k of source | **77 / 73 / 70 tok/s** | 22 at 4k; 1.8 at 30k |
+| Prompt reading at 4k / 30k / 90k | **1,306 / 1,292 / 1,258 tok/s** | 307 at 4k; 38 at 30k |
+
+Inkling 2 Mini (UD-Q2_K_XL, 96k context, 4-bit K/V, DFlash2; llama.cpp with its DSpark draft model):
+
+| | v1.1 | ArcAngel v1.2 | llama.cpp |
+|---|---|---|---|
+| New code | ~90 tok/s | **135 tok/s** | 33-38 tok/s (~3.8x) |
+| Rewriting a file | ~140 tok/s | **272 tok/s** | |
+| New code after 4k / 30k / 90k of source | 75 / 71 / 52 | **117 / 95 / 78 tok/s** | ~18 at 30k (5.3x); 90k does not fit |
+| Prompt reading at 4k / 90k (drafter loaded) | 984 / 705 | **1,616 / 1,268 tok/s** | ~225 at 4k (7.2x); 90k does not fit |
+| Prompt reading, peak (8k, more free VRAM) | ~1,000 | **~2,500 tok/s** | |
+
+- **Qwen4-35B-A3B** (Qwen), a second model with its own engine: 256 experts (8 a token, 3B active), Gated DeltaNet
+  and sparse attention, a built-in MTP block that ArcAngel drafts with. `./install.sh --model qwen4`, API model
+  `qwen4-35b-a3b`, natively or in Docker. `./install.sh` asks which model to install (on cards with a Qwen4 recipe;
+  `-y` keeps Inkling 2 Mini).
+  - The experts live in pinned system RAM with a hot-expert cache on the card that the GPU manages itself (admitted
+    on a miss, copied inside the expert kernel), so every card runs both recipes: **Q2** (UD-Q2_K_XL, the fastest)
+    and **Q4** (UD-Q4_K_XL, better quality; B580: 49 / 52 / 68 tok/s short / code / edit, ~1,040 tok/s prompts).
+    96k context on the B580, 64k on the B570, up to 1M on the Pro cards (cards-qwen4.tsv). The B580 recipes are
+    tested; the rest are sized from each card's memory.
+  - A fused decode path (several layers' small steps in one kernel, token counts fixed at compile time, the LM head
+    in a planar Q6_K layout), GPU argmax, and MTP plus copy drafting checked four tokens at a time.
+  - 8-bit or 4-bit K/V cache (`--kv-bits`): 8-bit where the card can spare it, 4-bit where it cannot. Accuracy
+    against llama.cpp (mean KL): Q2 0.013, Q4 0.009; the quantized caches within ~0.003.
+  - Long prompts borrow the cache's last slots for their scratch while they run, so the cache is larger for decode;
+    prompt chunks of 2048 tokens where the cache holds 64+ experts a layer; the indexer's scoring on oneMKL.
+  - Needs 32 GB of system RAM for Q2 and 48 GB for Q4 (the 11.5 GB n-gram table shared by both wants to stay in the
+    page cache). Lunar Lake has no Qwen4 recipe yet.
+- **Inkling 2 Mini: prompt reading up to ~2,500 tok/s**, from ~1,000 in v1.1 (B580, an 8k prompt): the prompt path's
+  matrix multiplies on the matrix units through oneMKL, experts grouped across chunks, a new attention kernel, and
+  every prompt buffer planned at start-up. In the server's default setup (96k context with the DFlash2 drafter
+  loaded) 4k prompts read at 1,616 tok/s (984 in v1.1) and 90k at 1,268 (705); with more VRAM free (a smaller
+  context, no drafter, or a larger card) it reaches ~2,500. Details below.
+- **Inkling 2 Mini: generation ~1.5x faster**: new code ~90 -> 135 tok/s, a file rewrite ~140 -> 272, new code
+  after 90k of source 52 -> 78. Plain decode is ~20% faster (int8 dot products on the packed instruction) and
+  speculative decoding gains more (a learned check policy, 16-token checks, attention and the LM head of checks on
+  the matrix units). Details below.
+- README, installer, server and the repository description describe the engine, not one model; the README lists each
+  model with its performance and recipes.
+
+Everything since v1.1.0, in detail:
 
 - **Speculative decoding faster** (B580, UD-Q2_K_XL, server at temperature 0): edits 227 -> ~265 tok/s, code
   ~150 -> ~160, an 87k-token prompt 63-72 -> 73-86; replayed greedy traces: code 141 -> ~170, prose 131 -> ~154.
