@@ -47,11 +47,14 @@ timings and how much of the context is in use.
 
 `ARCANGEL_TP=2` runs one model across two Xe2 cards (tensor parallel): each card holds half of every layer's
 attention heads, KV cache and expert width, so each needs about half the weights and half the cache. The cards
-exchange two small vectors per layer visit (96 per token), each waiting for the other through Level Zero events.
-Copy drafting and DFlash2 work as on one card; DSpark and expert offloading do not.
+exchange two small vectors per layer visit (96 per token for Inkling, 82 for Qwen4), each waiting for the other
+through Level Zero events. Inkling: copy drafting and DFlash2 work as on one card; DSpark and expert offloading do
+not. Qwen4: MTP and copy drafting work as on one card; each card keeps half of every expert in its hot-expert cache,
+so it caches about twice the experts (a B580: 203 of 256 a layer instead of 86) and the CPU computes far fewer.
 
-The installer offers it when it finds two of the same card (`./install.sh --setup dual`), with a recipe per card
-in [cards.tsv](../cards.tsv): on two B580s, UD-Q4_K_XL with a 192k context. By hand:
+The installer offers it when it finds two of the same card: Inkling `./install.sh --setup dual`, with a recipe per
+card in [cards.tsv](../cards.tsv) (on two B580s, UD-Q4_K_XL with a 192k context); Qwen4 `./install.sh --model qwen4
+--setup q2|q4 --dual` (the one-card recipe, split). By hand:
 
 ```bash
 # ~/.config/arcangel/arcangel.env
@@ -59,8 +62,10 @@ ARCANGEL_TP=2
 # ARCANGEL_TP_DEVS=0,1      # the two cards, in ARCANGEL_DEVICE numbering (default: the two discrete cards with the most memory)
 ```
 
-It is new: checked with both halves on one B580 (the answers match the single-card engine's), and by a user on two
-Arc Pro B70s (151 tok/s with speculative decoding, with an earlier exchange scheme). If you try it, please report the
+It is new. Inkling: checked with both halves on one B580 (the answers match the single-card engine's), and by a
+user on two Arc Pro B70s (151 tok/s with speculative decoding, with an earlier exchange scheme). Qwen4: checked with
+both halves on one B580 only (the same accuracy as one card); from one half's kernel times, two B580s should decode
+~1.3x and read prompts ~1.5x as fast as one, the hyper-connection mixing, router and head being run on both cards. If you try it, please report the
 server's `tensor parallel` log line, `tok/s` and any errors in an issue. `ARCANGEL_TP_P2P=0` turns off
 peer-to-peer copies between the cards.
 

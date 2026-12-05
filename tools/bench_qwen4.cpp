@@ -1,6 +1,9 @@
 // bench-qwen4 MODEL-00001-of-00002.gguf [N_DECODE] [PROMPT_TOKENS] : decode speed of the Qwen4 engine
 #include "device.h"
 #include "qwen4.h"
+#include "qwen4_tp.h"
+
+#include <memory>
 
 #include <chrono>
 #include <cmath>
@@ -18,13 +21,32 @@ int main(int argc, char ** argv) {
     int n_prompt = argc > 3 ? std::atoi(argv[3]) : 16;
     sycl::queue q = ink::make_queue(getenv("Q4_KPROF") != nullptr);
     auto t0 = std::chrono::steady_clock::now();
-    ink::qwen4::Model m(q, argv[1]);
-    std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.device_bytes / 1073741824.0,
-                m.host_bytes / 1073741824.0);
     // Q4_CTX: the engine's context (the server's 98304 sizes the K/V cache and so the expert cache); Q4_KV its bits
     const int n_ctx = getenv("Q4_CTX") ? std::atoi(getenv("Q4_CTX")) : n_prompt + n_dec + 16;
-    ink::qwen4::Engine eng(q, m, n_ctx);
+    // Q4_TP=a,b: tensor parallel over Level Zero GPUs a and b (0,0: both shards on one card, a test mode)
+    std::unique_ptr<ink::qwen4::Model> mp;
+    std::unique_ptr<ink::qwen4::Runner> ep;
+    if (const char * tp = getenv("Q4_TP")) {
+        int a = 0, b = 0;
+        if (std::sscanf(tp, "%d,%d", &a, &b) != 2) {
+            std::fprintf(stderr, "Q4_TP: two devices, e.g. 0,1\n");
+            return 2;
+        }
+        ep = std::make_unique<ink::qwen4::TpPair>(argv[1], n_ctx, 0, 16, std::vector<int>{a, b});
+        std::printf("loaded in %.1f s (tensor parallel)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    } else {
+        // Q4_SHARD=i/n (timing only, wrong output): tensor-parallel shard i of n alone, no exchanges; with
+        // Q4_DC_FORCEHIT=1 Q4_KPROF=1 the kernel time one card would spend in an n-card split
+        int si = 0, sn = 1;
+        if (const char * sh = getenv("Q4_SHARD")) std::sscanf(sh, "%d/%d", &si, &sn);
+        mp = std::make_unique<ink::qwen4::Model>(q, argv[1], si, sn);
+        std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), mp->device_bytes / 1073741824.0,
+                    mp->host_bytes / 1073741824.0);
+        ep = std::make_unique<ink::qwen4::Engine>(q, *mp, n_ctx);
+    }
+    ink::qwen4::Runner & eng = *ep;
+    auto * eng1 = dynamic_cast<ink::qwen4::Engine *>(ep.get());
     int pos = 0, tok = 760;
     std::vector<int32_t> prompt(n_prompt);
     for (int i = 0; i < n_prompt; ++i) prompt[i] = 1000 + (int32_t) ((i * 7919ull) % 150000);
@@ -167,7 +189,7 @@ int main(int argc, char ** argv) {
                     "matches plain greedy for the first %d tokens\n",
                     k, got.size(), ss, got.size() / ss, (double) acc_total / rounds, 100.0 * acc_total / (rounds * k), rounds, same);
         std::printf("per round: verify %.2f ms, draft %.2f ms\n", tver / rounds, tdr / rounds);
-        if (getenv("Q4_CACHECHECK")) eng.check_cache();
+        if (getenv("Q4_CACHECHECK") && eng1) eng1->check_cache();
         if (getenv("Q4_SPEC_PRINT")) {
             std::printf("ref:");
             for (int i = 0; i < (int) std::min<size_t>(ref.size(), 128); ++i) std::printf(" %d", ref[i]);
@@ -214,6 +236,6 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < (int) std::min<size_t>(out.size(), 12); ++i) std::printf(" %d", out[i]);
         std::printf("\n");
     }
-    if (getenv("Q4_CACHECHECK")) eng.check_cache();
+    if (getenv("Q4_CACHECHECK") && eng1) eng1->check_cache();
     std::printf("free VRAM after the run: %.0f MiB\n", ink::describe(q.get_device()).free_bytes / 1048576.0);
 }

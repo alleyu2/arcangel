@@ -3,6 +3,9 @@
 // (tools/ref_dump: s<step>_<name>.bin) and the logits.
 #include "device.h"
 #include "qwen4.h"
+#include "qwen4_tp.h"
+
+#include <memory>
 
 #include <cmath>
 #include <functional>
@@ -41,10 +44,21 @@ int main(int argc, char ** argv) {
         while (f >> t) toks.push_back(t);
     }
     sycl::queue q = ink::make_queue();
-    ink::qwen4::Model m(q, argv[1]);
-    std::printf("loaded: %.2f GiB in VRAM, %.2f GiB of experts in host memory\n", m.device_bytes / 1073741824.0,
-                m.host_bytes / 1073741824.0);
-    ink::qwen4::Engine eng(q, m, std::max(512, (int) toks.size() + n_steps + 16));
+    const int n_ctx = std::max(512, (int) toks.size() + n_steps + 16);
+    // Q4_TP=a,b: tensor parallel over Level Zero GPUs a and b (0,0: both shards on one card); logits only
+    std::unique_ptr<ink::qwen4::Model> mp;
+    std::unique_ptr<ink::qwen4::Runner> ep;
+    if (const char * tp = getenv("Q4_TP")) {
+        int a = 0, b = 0;
+        if (std::sscanf(tp, "%d,%d", &a, &b) != 2) return 2;
+        ep = std::make_unique<ink::qwen4::TpPair>(argv[1], n_ctx, 0, 16, std::vector<int>{a, b});
+    } else {
+        mp = std::make_unique<ink::qwen4::Model>(q, argv[1]);
+        std::printf("loaded: %.2f GiB in VRAM, %.2f GiB of experts in host memory\n", mp->device_bytes / 1073741824.0,
+                    mp->host_bytes / 1073741824.0);
+        ep = std::make_unique<ink::qwen4::Engine>(q, *mp, n_ctx);
+    }
+    ink::qwen4::Runner & eng = *ep;
 
     int step = 0, tok_i = 0, n_tok = 1;
     std::map<std::string, double> worst;  // name -> worst relative error over the prompt
@@ -89,7 +103,11 @@ int main(int argc, char ** argv) {
         }
     };
     // the fused path (default) is checked on the logits only; Q4_FAST=0: the per-op path, every tensor
-    if (getenv("Q4_FAST") && atoi(getenv("Q4_FAST")) == 0) eng.hook = hk;
+    if (getenv("Q4_FAST") && atoi(getenv("Q4_FAST")) == 0) {
+        auto * e1 = dynamic_cast<ink::qwen4::Engine *>(ep.get());
+        if (!e1) throw std::runtime_error("Q4_FAST=0 needs one engine (not Q4_TP)");
+        e1->hook = hk;
+    }
     auto check_logits = [&](const std::vector<float> & lg, int s) {
         Ref r;
         if (!load(dir + "/s" + std::to_string(s) + "_logits.bin", r)) return -1;

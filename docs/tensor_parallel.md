@@ -136,3 +136,38 @@ B70s it then ran clean: ~118-132 tok/s with speculative decoding at short contex
    when `ARCANGEL_TP=2`, with copy drafting and DFlash2 on card 0.
 5. Two-card exchange through pinned host memory with flags and a timeout.
 6. Installer and README: an experimental two-card setup row, off by default.
+
+## Qwen4-35B-A3B (2026-12-05)
+
+The same switch (`ARCANGEL_TP=2`, `ARCANGEL_TP_DEVS`) runs Qwen4 across two cards: `qwen4::TpPair`
+(`src/qwen4_tp.{h,cpp}`) drives two `qwen4::Engine`s, one per shard, in lockstep (shard 1 on a worker thread), over
+the same `TpLink` exchanges as above. The installer's `--dual` (with `--setup q2` or `q4`) writes it.
+
+| Part | Card c (of 2) | Notes |
+|---|---|---|
+| DeltaNet `attn_qkv_gate`, `ssm_conv1d` | key heads 8c..8c+7, value heads 8c.. and 16+8c.. | value head h reads key head h % 16, so the pairs stay on one card |
+| `ssm_dt`, `ssm_a`, `ssm_beta_alpha` | those value heads | |
+| `ssm_out` | its input columns of those heads | -> exchange 1 |
+| QSA `attn_q` / `attn_k`, `attn_v` | query heads 8c..8c+7 / KV head c | 8 query heads a KV head |
+| `attn_output` | input columns 2048c.. | -> exchange 1 |
+| experts, shared expert: gate, up | FF rows 256c.. | one K-quant superblock |
+| experts, shared expert: down | input columns 256c.. | -> exchange 2 |
+| hyper-connections, router, norms, indexer, PLE, embedding, LM head, MTP `eh_proj` | full | replicated |
+
+The weights are sliced at load from the GGUF bytes, before repacking, so the kernels are the single-card ones with
+the shard's head and FF counts (`Hp` holds them). Both cards run the head, so both pick the same tokens (greedy, GPU
+sampling, MTP drafts) with no token hand-off. Each card's hot-expert cache holds half of every expert, so it holds
+about twice the experts; a cache miss is computed by the CPU for that card's half (3 threads a card). The exchange
+after the MoE needs the CPU's part first, so the deferred CPU hand-off is off.
+
+Checked with both halves on one B580 (`Q4_TP=0,0` in `test-qwen4` / `bench-qwen4`): mean KL against llama.cpp over 30
+decode steps 0.0091 (one card 0.0086); a prompt through the batched path matches the single-card engine to KL 5e-5;
+later steps differ from it by 0.0086 a step, the routing flips of a changed summation order (single-card kernel
+swaps give 0.003-0.005).
+
+Expected speed (one half alone on a B580, `bench-qwen4` with `Q4_SHARD=0/2`, all experts cached): a 2-token check
+13.0 -> 10.2 ms of kernel time; about 5 ms of it is work both cards repeat (hyper-connection mixing 2.6, head 1.2,
+router 0.9: small, latency-bound kernels). With the misses mostly gone (16.4 ms a real check now) and the exchanges,
+~12 ms: ~1.3x decoding. Prompts: 1,432 -> 2,306 tok/s for one half at 8k, ~1.5x after the exchanges (a 4096-token
+chunk exchanges 32 MB twice a layer). Splitting the head's vocabulary would save ~0.6 ms a check but needs three more
+exchanges for sampling. Not yet measured on two cards.

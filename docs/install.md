@@ -32,6 +32,8 @@ kept unless you add `--models`).
 | Option | Effect |
 |---|---|
 | `--card ID`, `--setup vram\|offload`, `-y` | install without questions (`--list-cards` shows the IDs and recipes) |
+| `--model qwen4`, `--setup q2\|q4` | Qwen4-35B-A3B and its recipe |
+| `--setup dual` (Inkling), `--dual` (Qwen4) | **experimental**: the model split across two of the same card |
 | `--docker` / `--native` | choose how it runs |
 | `--model FILE` | use a GGUF you already have |
 | `--ctx N`, `--kv-bits 4\|8`, `--port N` | override the recipe |

@@ -145,7 +145,8 @@ that loads; it slows down sharply past ~14k tokens there), no drafting (its serv
 
 System RAM for the experts and the n-gram table: 32 GB for Q2, 48 GB recommended for Q4. Each recipe uses an 8-bit
 K/V cache where the card can spare the memory and 4-bit where it cannot (the cache of experts gets the rest). Lunar
-Lake has no Qwen4 recipe yet. Recipes: [cards-qwen4.tsv](cards-qwen4.tsv); details: [docs/qwen4.md](docs/qwen4.md).
+Lake has no Qwen4 recipe yet. Two of the same card can split either recipe between them (`--dual`, experimental:
+each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt reading, not yet measured on two cards). Recipes: [cards-qwen4.tsv](cards-qwen4.tsv); details: [docs/qwen4.md](docs/qwen4.md).
 
 </details>
 

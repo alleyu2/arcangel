@@ -4,6 +4,7 @@
 
 #include "device.h"
 #include "gguf_file.h"
+#include "tp.h"
 
 #include <sycl/sycl.hpp>
 
@@ -34,6 +35,7 @@ struct Hp {
     uint32_t ple_off[16] = {}, ple_vocab[16] = {};
     bool recurrent[41] = {};
     bool has_mtp = false;
+    int tp_n = 1, tp_i = 0;  // tensor parallel: shard tp_i of tp_n (the head and FF counts above are the shard's)
     int key_dim() const { return ssm_state * ssm_groups; }    // 2048
     int value_dim() const { return ssm_state * ssm_heads; }   // 4096
     int conv_ch() const { return 2 * key_dim() + value_dim(); }  // 8192
@@ -68,8 +70,9 @@ struct Layer {
 
 class Model {
 public:
-    // path: the first shard; the second (the n-gram table) is found next to it
-    Model(sycl::queue & q, const std::string & path);
+    // path: the first shard; the second (the n-gram table) is found next to it. tp_n > 1: tensor-parallel shard tp_i of
+    // tp_n (its part of every split weight; qwen4.cpp Model::Model)
+    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -89,53 +92,87 @@ private:
     std::vector<void *> allocs_;
 };
 
+// What the C API drives: one Engine, or tensor parallel over two cards (TpPair, qwen4_tp.h)
+class Runner {
+public:
+    virtual ~Runner() = default;
+    virtual const std::vector<float> & step(int32_t tok, int pos) = 0;
+    virtual int32_t step_argmax(int32_t tok, int pos) = 0;
+    virtual const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) = 0;
+    virtual int batch_cap() const = 0;
+    virtual const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) = 0;
+    virtual std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) = 0;
+    virtual void commit(int keep) = 0;
+    virtual std::vector<int32_t> draft(int32_t y, int pos, int k) = 0;
+    virtual int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) = 0;
+    virtual std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) = 0;
+    virtual int spec_max() const = 0;
+    virtual bool has_mtp() const = 0;
+    virtual void save(int id) = 0;
+    virtual int restore(int id) = 0;
+    virtual void drop(int id) = 0;
+    virtual int restore_pos_probe() const = 0;
+    virtual const Hp & hp() const = 0;
+    virtual void reset() = 0;
+};
+
+// Tensor parallel options of one shard's engine
+struct TpOpts {
+    uint64_t vram_cap = 0;  // plan with at most this much free VRAM (two shards on one card: half each); 0: no cap
+    int cpu_threads = 0;    // CpuMoe threads (the shards share the CPU); 0: the default
+};
+
 // Single-sequence engine: decode one token at a time (the prompt runs through the same path for now).
-class Engine {
+class Engine : public Runner {
   public:
     void check_cache();  // developer aid: cached expert bytes against the host copies
 public:
     // chunk: tokens a prompt chunk (0: Q4_CHUNK or 1024)
     // kv_bits: K/V cache 16 (f16), 8 or 4 (Q4_KV overrides)
-    Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk = 0, int kv_bits = 16);
+    Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk = 0, int kv_bits = 16, const TpOpts & tp = {});
     int kv_bits() const { return kv_bits_; }
+    // tensor parallel: the link to the other shard's engine (set before the first pass; every pass then exchanges
+    // the attention / DeltaNet and the MoE outputs with it, twice a layer)
+    void set_link(TpLink * l);
+    void prepare();  // the lazily allocated decode buffers, now (two shards on one card: before either decodes)
     ~Engine();
     Engine(const Engine &) = delete;
     Engine & operator=(const Engine &) = delete;
 
     // run token `tok` at position `pos` (positions must be consecutive from 0); returns the logits (host)
-    const std::vector<float> & step(int32_t tok, int pos);
+    const std::vector<float> & step(int32_t tok, int pos) override;
     // greedy: the argmax only (the fused path takes it on the GPU and copies no logits)
-    int32_t step_argmax(int32_t tok, int pos);
-    void reset();
-    const Hp & hp() const { return m_.hp; }
+    int32_t step_argmax(int32_t tok, int pos) override;
+    void reset() override;
+    const Hp & hp() const override { return m_.hp; }
 
     // Several tokens at positions pos0, pos0 + 1, ... (pos0 = the tokens so far) through the batched path, in chunks of
     // up to batch_cap() tokens. all = false: returns the logits after the last token; true (n <= 16): [n][vocab].
-    const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false);
-    int batch_cap() const { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
+    const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false) override;
+    int batch_cap() const override { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
     // trunk, logits after every one ([n][vocab]); the recurrent state after each token is kept so commit(keep) can
     // go back to the state after the first `keep` tokens. draft(): from the next token y at position pos (the last
     // accepted trunk rows feed the MTP block, see mtp_rows), k greedy draft tokens.
-    const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0);
-    std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0);
-    void commit(int keep);
-    std::vector<int32_t> draft(int32_t y, int pos, int k);
+    const std::vector<float> & verify(const std::vector<int32_t> & toks, int pos0) override;
+    std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0) override;
+    void commit(int keep) override;
+    std::vector<int32_t> draft(int32_t y, int pos, int k) override;
     // GPU sampling at temperature temp (full vocabulary; sample.h): a decode step returning a sampled token, and a
     // check of toks[1..n) as point-mass drafts returning {accepted, next token}
-    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed);
-    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed);
-    int spec_max() const { return SPEC_MAX_; }
-    bool has_mtp() const { return m_.hp.has_mtp; }
+    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed) override;
+    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) override;
+    int spec_max() const override { return SPEC_MAX_; }
+    bool has_mtp() const override { return m_.hp.has_mtp; }
 
     // Prompt-cache snapshots (host memory): the state that is not positional (DeltaNet state, convolution histories,
     // the MTP input) at the current end of the sequence. The K/V caches stay valid below it, so restoring a snapshot
     // taken at position p lets a prompt that shares the first p tokens continue from p. restore() returns p or -1.
-    void save(int id);
-    int restore(int id);
-    void drop(int id) { snaps_.erase(id); }
-    int restore_pos_probe() const { return (int) toks_.size(); }  // the tokens the engine has processed
+    void save(int id) override;
+    int restore(int id) override;
+    void drop(int id) override { snaps_.erase(id); }
+    int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)
     std::function<void(const std::string &, const float *, int64_t)> hook;
@@ -232,6 +269,12 @@ private:
     sycl::queue & q_;
     const Model & m_;
     int n_ctx_;
+    // tensor parallel
+    TpOpts tp_;
+    TpLink * link_ = nullptr;
+    uint64_t tpx_n_ = 0, mb_n_ = 0;  // exchanges so far (ping-pong half), link mailbox count
+    void xchg(float * buf, size_t n);  // buf (n floats) += the other shard's partial of it
+    uint64_t free_vram() const;      // the device's free memory, at most tp_.vram_cap
     std::vector<void *> allocs_;
     std::vector<int32_t> toks_;  // the sequence so far (n-gram hashing)
     // state

@@ -131,3 +131,5 @@ Facts checked in the reference source:
 Next: `src/qwen4.{h,cpp}` engine (dense weights on the GPU in their file formats, experts computed on the CPU from
 the mapping for the first, correctness-only version; n-gram rows hashed and decoded on the host), a test comparing
 each layer with the dump, then offload / speed work and MTP.
+
+Two cards (tensor parallel, experimental): [tensor_parallel.md](tensor_parallel.md#qwen4-35b-a3b-2026-12-05).

@@ -8,6 +8,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "qwen4.h"
+#include "qwen4_tp.h"
 #include "tp_engine.h"
 
 #include <chrono>
@@ -39,7 +40,7 @@ struct Handle {
     std::map<int, ink::Dflash2Engine::Snapshot> dflash2_snaps;
     // Qwen4 (GGUF architecture qwen4exp): its own model and engine (src/qwen4.h); eng stays null
     std::unique_ptr<ink::qwen4::Model> q4m;
-    std::unique_ptr<ink::qwen4::Engine> q4;
+    std::unique_ptr<ink::qwen4::Runner> q4;  // an Engine, or a TpPair (ARCANGEL_TP=2: both shards' models inside it)
 };
 
 int32_t argmax_of(const float * v, size_t n) {
@@ -84,29 +85,34 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
     try {
         auto h = std::make_unique<Handle>();
         h->file = std::make_unique<ink::GgufFile>(path);
+        // ARCANGEL_TP=2 (experimental): the model split across two cards. ARCANGEL_TP_DEVS=a,b (default:
+        // tp_pick_devices; "0,0" = both shards on one card, a test mode)
+        const char * tpe = getenv("ARCANGEL_TP");
+        const bool tp_on = tpe && *tpe && std::string(tpe) != "0" && std::string(tpe) != "1";
+        auto tp_devs = [&] {
+            if (std::string(tpe) != "2") throw std::runtime_error("ARCANGEL_TP: only 2 cards are supported");
+            const char * de = getenv("ARCANGEL_TP_DEVS");
+            if (de && *de) {
+                const std::string ds = de;
+                const size_t comma = ds.find(',');
+                if (comma == std::string::npos) throw std::runtime_error("ARCANGEL_TP_DEVS: two devices, e.g. 0,1");
+                return std::vector<int>{std::atoi(ds.substr(0, comma).c_str()), std::atoi(ds.substr(comma + 1).c_str())};
+            }
+            return ink::tp_pick_devices();
+        };
         if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
+            if (tp_on) {
+                h->q4 = std::make_unique<ink::qwen4::TpPair>(path, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16, tp_devs());
+                return h.release();
+            }
             h->q = ink::make_queue();
             h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path);
             h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
             return h.release();
         }
-        const char * tpe = getenv("ARCANGEL_TP");
-        if (tpe && std::string(tpe) != "0" && std::string(tpe) != "1" && *tpe) {
-            if (std::string(tpe) != "2") throw std::runtime_error("ARCANGEL_TP: only 2 cards are supported");
-            // ARCANGEL_TP_DEVS=a,b (default: tp_pick_devices; "0,0" = both shards on one card, a test mode)
-            // for host-synchronised exchanges (debugging)
-            const char * de = getenv("ARCANGEL_TP_DEVS");
-            std::vector<int> devs;
-            if (de && *de) {
-                const std::string ds = de;
-                const size_t comma = ds.find(',');
-                if (comma == std::string::npos) throw std::runtime_error("ARCANGEL_TP_DEVS: two devices, e.g. 0,1");
-                devs = {std::atoi(ds.substr(0, comma).c_str()), std::atoi(ds.substr(comma + 1).c_str())};
-            } else {
-                devs = ink::tp_pick_devices();
-            }
-            h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, devs);
+        if (tp_on) {
+            h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, tp_devs());
             h->q = h->tp->lead_queue();
             h->model = &h->tp->lead_model();
             h->eng = &h->tp->lead();

@@ -24,6 +24,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Qwen4 Q4 decode a few % faster:** new code 100 -> 110 tok/s, edit 142 -> 147, after 4k / 30k 93 / 86 -> 98 / 89.
   The CPU computes its missed experts two rows at a time (same results bit for bit), the GPU queues the next layer
   before the CPU's part is done (a Level Zero event the host signals), cheaper cache bookkeeping in the router.
+- **Qwen4 on two cards (EXPERIMENTAL):** `ARCANGEL_TP=2` now splits Qwen4-35B-A3B across two cards as it does
+  Inkling (each card holds half of every layer's heads and expert width, and caches twice the experts). Installer:
+  `./install.sh --model qwen4 --setup q2|q4 --dual`, or offered when it finds two of the same card. Checked with both
+  halves on one B580 (same accuracy as one card); estimated ~1.3x decoding and ~1.5x prompt reading on two B580s, not
+  yet measured on real cards: reports welcome. Design: docs/tensor_parallel.md.
 - `bench/depth.py`: the long-context benchmark behind the README's depth rows. `test-qwen4`: `Q4_LG_SAVE` /
   `Q4_LG_CMP` compare two engine runs' logits.
 

@@ -12,7 +12,7 @@
 #   1. picks the card profile (cards.tsv) and the setup: "vram" (everything on the card: faster, smaller quant
 #      or context), "offload" (part of the experts in system RAM: better quant or more context, slower) or, with
 #      two of the same card, "dual" (EXPERIMENTAL: the model split across both cards); with --model qwen4 the
-#      recipe "q2" or "q4" (cards-qwen4.tsv)
+#      recipe "q2" or "q4" (cards-qwen4.tsv), on one card or (--dual, EXPERIMENTAL) split across two
 #   2. checks the build tools and GPU runtime (on Arch-based systems it can install them with pacman)
 #   3. downloads the model from Hugging Face (unsloth/Inkling-2-Mini-GGUF) and the tokenizer and chat
 #      template (thinkingmachines/Inkling-2-Mini); Qwen4: both files of unsloth/Qwen4-35B-A3B-GGUF
@@ -49,6 +49,7 @@ version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO/server/inkling_server.p
 
 route="" setup="" card="" model="" port=8082 ctx="" kv="" yes=0 deps=1 build_only=0 build_image=0 service=1 opencode=1 start=1 models_dir="$DATA/models"
 dflash2=1
+tp=0  # 1: the model split across two cards (tensor parallel, EXPERIMENTAL): Inkling's --setup dual, Qwen4's --dual
 family=inkling  # or qwen4 (--model qwen4, or picked from a menu when no --model is given)
 model_set=0
 
@@ -61,6 +62,8 @@ Options:
   --setup vram|offload|dual  full-VRAM recipe (default), the offload recipe (needs ~32 GB of system RAM), or
                      the two-card recipe (EXPERIMENTAL: two of the same card, the model split across both)
                      with --model qwen4: q2 or q4 (UD-Q2_K_XL / UD-Q4_K_XL, see cards-qwen4.tsv)
+  --dual             with --model qwen4: split the recipe across two of the same card (EXPERIMENTAL; each card holds
+                     half of every layer and caches twice the experts: faster decoding and prompt reading)
   --docker           run the engine in a container (compose.yaml), nothing but Docker installed on the host
   --build-image      Docker route: build the image from this checkout instead of pulling the published one
   --native           build and run natively (the default when Docker is not chosen)
@@ -86,6 +89,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --card) card=$2; shift ;;
     --setup) setup=$2; shift ;;
+    --dual) tp=1 ;;
     --docker) route=docker ;;
     --build-image) build_image=1 ;;
     --native) route=native ;;
@@ -190,6 +194,7 @@ if [ "${list:-0}" = 1 ] && [ $family = qwen4 ]; then
     printf '%-6s %-22s  UD-Q2_K_XL %5dk %s-bit %-9s  UD-Q4_K_XL %5dk %s-bit %s\n' "$id" "$name" $((q2c / 1024)) "$q2k" "$q2s" \
       $((q4c / 1024)) "$q4k" "$q4s"
   done < <(q4profiles)
+  echo "two of the same card: add --dual (EXPERIMENTAL: either recipe split across both cards, same context)"
   exit 0
 fi
 if [ "${list:-0}" = 1 ]; then
@@ -257,7 +262,13 @@ if [ $model_set = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$(q4field "$c
   read -r -p "  Which model? [1] " pick
   case ${pick:-1} in 1) family=inkling ;; 2) family=qwen4 ;; *) die "no such choice: $pick" ;; esac
 fi
+# --dual: Inkling's two-card recipe is a setup of its own
+if [ $family = inkling ] && [ $tp = 1 ]; then
+  [ -z "$setup" ] || [ "$setup" = dual ] || die "--dual with Inkling: use --setup dual (its two-card recipe) instead of --setup $setup"
+  setup=dual
+fi
 if [ $family = qwen4 ]; then
+  if [ "$setup" = dual ]; then tp=1; setup=""; fi
   [ "$(q4field "$card" 2)" != - ] && [ -n "$(q4field "$card" 2)" ] ||
     die "no Qwen4 recipe for the $cname yet (an integrated GPU: its memory is the system's, the expert cache would hold the experts twice)"
   user_model=""
@@ -285,6 +296,13 @@ if [ $family = qwen4 ]; then
       case ${pick:-$def} in 1) setup=q2 ;; 2) setup=q4 ;; *) die "no such choice: $pick" ;; esac
     fi
   fi
+  if [ $tp = 0 ] && [ $yes = 0 ] && [ $build_only = 0 ] && [ "$card" = "$detected" ] && [ "$ndetected" -ge 2 ]; then
+    echo
+    echo "  Found $ndetected ${cname}s. Split Qwen4 across two of them? (EXPERIMENTAL: each card holds half of every layer"
+    echo "  and caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt reading, not yet measured on real cards)"
+    read -r -p "  Use two cards? [y/N] " pick
+    case ${pick:-n} in y|Y|yes) tp=1 ;; esac
+  fi
   case $setup in
     q2|vram) setup=q2; quant=Q2_K_XL; ctx=${ctx:-$(q4field "$card" 2)}; kv=${kv:-$(q4field "$card" 3)}; status=$(q4field "$card" 4); need_ram=20 ;;
     q4) quant=Q4_K_XL; ctx=${ctx:-$(q4field "$card" 5)}; kv=${kv:-$(q4field "$card" 6)}; status=$(q4field "$card" 7); need_ram=28 ;;
@@ -300,7 +318,14 @@ if [ $family = qwen4 ]; then
     gguf_name=${user_model##*/}
     gguf2_name=${gguf_name%-00001-of-00002.gguf}-00002-of-00002.gguf
   fi
-  ok "$cname, Qwen4-35B-A3B $setup recipe: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip"
+  ok "$([ $tp = 1 ] && echo "2x " || true)$cname, Qwen4-35B-A3B $setup recipe: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, chip $chip"
+  if [ $tp = 1 ]; then
+    if [ $build_only = 0 ] && [ "$ndetected" -lt 2 ]; then
+      warn "--dual needs two ${cname}s; found ${ndetected} (the server will refuse to start with fewer than two GPUs)"
+    fi
+    warn "Qwen4 on two cards (tensor parallel) is EXPERIMENTAL: checked with both halves on one B580, not yet on two cards."
+    warn "Please report how it runs (the server log's 'tensor parallel' line, tok/s, errors) in an issue."
+  fi
   if [ "$status" = untested ]; then
     warn "this recipe has not been run on a real $cname yet; the context comes from its memory size."
     warn "If the server refuses to start or runs slowly, re-run with a smaller --ctx."
@@ -347,6 +372,7 @@ case $setup in
     ctx=${ctx:-$(field "$card" 12)}; kv=${kv:-$(field "$card" 11)}
     [ "$offload" = none ] || [ "$mem_gib" -ge 28 ] || warn "the offload setup keeps ~8-9 GB of experts in RAM and wants ~32 GB in total; this machine has ${mem_gib} GB" ;;
   dual)
+    tp=1
     quant=$(field "$card" 15); status=$(field "$card" 18); offload=""
     [ -n "$quant" ] && [ "$quant" != "-" ] || die "the $cname has no two-card recipe"
     ctx=${ctx:-$(field "$card" 17)}; kv=${kv:-$(field "$card" 16)}
@@ -417,7 +443,7 @@ if [ $yes = 0 ] && [ $build_only = 0 ]; then
   echo "${B}==> Plan${N}"
   echo "  release:   ArcAngel ${version:-?}, $channel$([ "$channel" = nightly ] && echo " (new features, some experimental; 'git checkout main' for the stable release)" || true)"
   if [ $family = qwen4 ]; then
-    echo "  setup:     $cname, Qwen4-35B-A3B $setup: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, experts in system RAM + a hot-expert cache"
+    echo "  setup:     $([ $tp = 1 ] && echo "2x " || true)$cname, Qwen4-35B-A3B $setup: UD-$quant, $((ctx / 1024))k context, $kv-bit K/V cache, experts in system RAM + a hot-expert cache$([ $tp = 1 ] && echo ", split across both cards (EXPERIMENTAL)" || true)"
   else
   echo "  setup:     $([ "$setup" = dual ] && echo "2x " || true)$cname, $setup: $quant, $((ctx / 1024))k context, $kv-bit K/V cache${offload:+, experts of layers $offload in RAM}$([ "$setup" = dual ] && echo ", split across both cards (EXPERIMENTAL)" || true)"
   fi
@@ -843,7 +869,7 @@ ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
 ARCANGEL_SETUP=$setup
 ARCANGEL_OFFLOAD=$offload
-$([ "$setup" != dual ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
+$([ $tp != 1 ] || printf '%s\n' "# EXPERIMENTAL: the model split across two cards (tensor parallel). ARCANGEL_TP_DEVS=0,1 picks the cards" \
   "# (Level Zero numbering, as ARCANGEL_DEVICE); unset: the two discrete cards with the most memory." "ARCANGEL_TP=2")
 # speculative decoding: copy drafting (no extra VRAM; ~1.5x on copied code, no loss elsewhere on a B580). With
 # offloading too (ARCANGEL_OFFLOAD_SPEC=0 turns it off there). Or a DSpark draft GGUF path (full VRAM only; slower than
@@ -960,7 +986,7 @@ if [ "$chip" = bmg_g21 ]; then unset_env INK_AOT_TARGETS; else set_env INK_AOT_T
 # speculative decoding: the server reads these from the container's environment
 set_env ARCANGEL_SPEC copy
 set_env ARCANGEL_DFLASH2 "$([ $dflash2 = 1 ] && echo /models/dflash2 || echo off)"
-if [ "$setup" = dual ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
+if [ $tp = 1 ]; then set_env ARCANGEL_TP 2; else unset_env ARCANGEL_TP; fi
 # Qwen4: the server writes the tokenizer and chat template it builds from the GGUF to $XDG_CACHE_HOME/arcangel
 [ $family = qwen4 ] && set_env XDG_CACHE_HOME /tmp
 grep -E '^(MODELS_DIR|MODEL|N_CTX|KV_BITS|INK_OFFLOAD|INK_AOT_TARGETS|ARCANGEL_SPEC|ARCANGEL_DFLASH2|ARCANGEL_TP)=' "$REPO/.env" | sed 's/^/    /'
@@ -1086,11 +1112,11 @@ fi
 echo
 echo "${B}Done.${N} ArcAngel: $cname, $setup setup, $gguf_name, $((ctx / 1024))k context."
 if [ $family = qwen4 ]; then
-  echo "  switch:      ./install.sh --model qwen4 --card $card --setup $([ $setup = q2 ] && echo q4 || echo q2)$([ "$route" = docker ] && echo " --docker")"
+  echo "  switch:      ./install.sh --model qwen4 --card $card --setup $([ $setup = q2 ] && echo q4 || echo q2)$([ $tp = 1 ] && echo " --dual")$([ "$route" = docker ] && echo " --docker")"
 else
 echo "  switch:      ./install.sh --card $card --setup $([ $setup = vram ] && echo offload || echo vram)$([ "$route" = docker ] && echo " --docker")"
 fi
-[ "$setup" != dual ] || echo "  two cards:   EXPERIMENTAL; please report how it runs (journalctl --user -u arcangel: the 'tensor parallel' line, tok/s)"
+[ $tp != 1 ] || echo "  two cards:   EXPERIMENTAL; please report how it runs (journalctl --user -u arcangel: the 'tensor parallel' line, tok/s)"
 if [ "$route" = docker ]; then
   echo "  docker:      settings in $REPO/.env (compose.yaml); logs: docker compose --project-directory $REPO logs -f"
 fi
