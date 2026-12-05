@@ -8,9 +8,10 @@
 #include "model.h"
 #include "quant.h"
 
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
 #include <algorithm>
