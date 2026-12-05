@@ -50,6 +50,71 @@ void host_free_raw(const sycl::context & ctx, void * p) {
     else release(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx), p);
 }
 
+namespace {
+struct ink_ze_event_pool_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_EVENT_POOL_DESC = 0x10
+    const void * pNext;
+    uint32_t flags;  // ZE_EVENT_POOL_FLAG_HOST_VISIBLE = 1
+    uint32_t count;
+};
+struct ink_ze_event_desc {
+    uint32_t stype;  // ZE_STRUCTURE_TYPE_EVENT_DESC = 0x11
+    const void * pNext;
+    uint32_t index;
+    uint32_t signal, wait;  // ZE_EVENT_SCOPE_FLAG_HOST = 4
+};
+using ze_pool_create_fn = int (*)(ze_context_handle_t, const ink_ze_event_pool_desc *, uint32_t, ze_device_handle_t *, void **);
+using ze_pool_destroy_fn = int (*)(void *);
+using ze_event_create_fn = int (*)(void *, const ink_ze_event_desc *, void **);
+using ze_event_fn = int (*)(void *);
+}  // namespace
+
+HostEvents::HostEvents(const sycl::queue & q, int n) : ctx_(q.get_context()) {
+    static const auto pool_create = (ze_pool_create_fn) ze_sym("zeEventPoolCreate");
+    static const auto ev_create = (ze_event_create_fn) ze_sym("zeEventCreate");
+    if (!pool_create || !ev_create || !ze_sym("zeEventHostSignal") || !ze_sym("zeEventHostReset") ||
+        q.get_backend() != sycl::backend::ext_oneapi_level_zero)
+        return;
+    const ze_context_handle_t zc = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx_);
+    ze_device_handle_t zd = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+    const ink_ze_event_pool_desc pd{0x10, nullptr, 1, (uint32_t) n};
+    void * pool = nullptr;
+    if (pool_create(zc, &pd, 1, &zd, &pool) != 0 || !pool) return;
+    for (int i = 0; i < n; ++i) {
+        const ink_ze_event_desc ed{0x11, nullptr, (uint32_t) i, 4, 4};
+        void * e = nullptr;
+        if (ev_create(pool, &ed, &e) != 0 || !e) {
+            static const auto ev_destroy = (ze_event_fn) ze_sym("zeEventDestroy");
+            for (void * x : ev_) if (ev_destroy) ev_destroy(x);
+            ev_.clear();
+            if (auto pdes = (ze_pool_destroy_fn) ze_sym("zeEventPoolDestroy")) pdes(pool);
+            return;
+        }
+        ev_.push_back(e);
+    }
+    pool_ = pool;
+}
+
+HostEvents::~HostEvents() {
+    if (!pool_) return;
+    static const auto ev_destroy = (ze_event_fn) ze_sym("zeEventDestroy");
+    static const auto pool_destroy = (ze_pool_destroy_fn) ze_sym("zeEventPoolDestroy");
+    for (void * e : ev_) if (ev_destroy) ev_destroy(e);
+    if (pool_destroy) pool_destroy(pool_);
+}
+
+sycl::event HostEvents::arm(int i) {
+    static const auto reset = (ze_event_fn) ze_sym("zeEventHostReset");
+    reset(ev_[i]);
+    return sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+        {(ze_event_handle_t) ev_[i], sycl::ext::oneapi::level_zero::ownership::keep}, ctx_);
+}
+
+void HostEvents::signal(int i) {
+    static const auto sig = (ze_event_fn) ze_sym("zeEventHostSignal");
+    sig(ev_[i]);
+}
+
 std::vector<sycl::device> level_zero_gpus() {
     // must be set before the runtime initialises Level Zero
     setenv("ZES_ENABLE_SYSMAN", "1", 0);

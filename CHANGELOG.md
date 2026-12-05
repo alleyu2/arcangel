@@ -16,7 +16,16 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
-Nothing yet since v1.2.1.
+- **Qwen4-35B-A3B Q4: prompt reading +29-34%** (B580, server): 1,045 / 1,075 / 1,074 -> 1,348 / 1,424 / 1,436 tok/s
+  at 4k / 30k / 90k. The next layer's experts now stream in without a copy queue waiting on the compute queue (that
+  wait slowed the next kernel ~6 ms a layer); 4096-token prompt chunks when the lent cache slots hold them (half the
+  PCIe expert traffic a token, the cache keeps its size); prompt attention on the matrix units for the 4- and 8-bit
+  K/V caches (`attend_sx`, 24% faster than the scalar kernel).
+- **Qwen4 Q4 decode a few % faster:** new code 100 -> 110 tok/s, edit 142 -> 147, after 4k / 30k 93 / 86 -> 98 / 89.
+  The CPU computes its missed experts two rows at a time (same results bit for bit), the GPU queues the next layer
+  before the CPU's part is done (a Level Zero event the host signals), cheaper cache bookkeeping in the router.
+- `bench/depth.py`: the long-context benchmark behind the README's depth rows. `test-qwen4`: `Q4_LG_SAVE` /
+  `Q4_LG_CMP` compare two engine runs' logits.
 
 ## v1.2.1
 

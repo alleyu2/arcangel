@@ -47,6 +47,48 @@ Speculative decoding since this table (greedy, not the same conditions): edits ~
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
 
+## Qwen4-35B-A3B Q4: prompt reading +30%, CPU wait (2026-12-05 evening, B580)
+
+Server, UD-Q4_K_XL, 96k context, 4-bit K/V, nightly 15cb67c against this change on the same day (`bench/sbench.py`
+warm; `bench/depth.py` seeds 1 and 2, mean):
+
+| | before | after |
+|---|---|---|
+| short / code / edit (tok/s) | 82 / 100 / 142 | 83 / 110 / 147 |
+| new code after 4k / 30k / 90k | 93 / 86 / 78 | 98 / 89 / 78 |
+| prompt reading at 4k / 30k / 90k | 1,045 / 1,075 / 1,074 | 1,348 / 1,424 / 1,436 |
+| 2-token check (`bench-qwen4`, code prompt) | 17.1-17.7 ms | 16.4-17.0 ms |
+
+Prompt reading:
+- **A copy queue waiting on the compute queue's event** (a barrier: the staging buffer the next layer's experts go
+  into was read two layers ago) slowed the next kernel on the compute queue by ~6 ms a layer (Level Zero; whichever
+  kernel came next: the hc norm, or DeltaNet when moved). The barrier event is now created before the layer's
+  attention is queued and the host waits for it (the MoE waits on the host each layer anyway), then queues the copies
+  with no dependency: +10.6% at 4k.
+- **4096-token chunks** when lending can hold them (the lent slots carry the scratch, the cache keeps 86-87 slots;
+  29 lent instead of 19): +8-9% at 8k / 16k; 8192 only +2% more with 90 MB left. At 2048, streaming the ~188
+  uncached experts a layer over PCIe (~14.7 GB a chunk) takes ~1.1 s of a ~1.3 s chunk: the wall was the link.
+- **Prompt attention on XMX** (`attend_sx`): the per-query key lists (2052 keys past 2k) rule out tiles shared
+  between queries; a query's 8 heads are the 8 rows. Two sub-groups split the 256 dims (partial scores added through
+  local memory), K / V rows unpacked 16 dims at a time into f16 rows (B column-major for K, row-major for V), 256
+  registers: 1042 -> 790 ms a 4096 chunk in list mode, 288 -> 222 dense; relative error 1e-4 against the scalar kernel.
+  One sub-group a pair 880 ms; packed B tiles built by shuffles 1660; 128 registers (spills) 1870.
+
+Where a 4096-token chunk goes now: attention ~0.9 s (per-query K/V gather and unpacking), MoE 0.69, hc 0.42, DeltaNet
+0.41, the MTP block's prompt pass ~0.36 (its MoE reads uncached experts, 28 ms a 512 rows). Next: K / V shared
+between neighbouring queries (their selected blocks overlap).
+
+Decode (CPU wait): the CPU's experts two rows at a time (gate with up, two down rows: bit-identical, the min / offset
+terms kept in their own accumulators; folding them in moved KL 0.0086 -> 0.0105 through routing flips); the deferred
+handoff (the add kernel queued behind a host-signaled Level Zero event, `HostEvents`; the next layer's kernels queued
+before the CPU computes; the GPU resumes ~4 us after the signal); the router's miss ranking among the misses only,
+plain logit loads after the acquire fence, the cache entries loaded at kernel start. The CPU's part is ~95 us a
+layer for ~1.9 experts at T=2, ALU-bound (as fast from L3) on a machine in the power-saver profile (no boost); ~1.7 ms
+a check stays exposed. Tried: fills on an out-of-order queue (slower), admitting by score against the victim, cache
+decay 0.99 (prose +7%, edit -2%), hc down split by stream (bit-exact: 2x slower, the 32-value norm chain; rounded:
+-0.14 ms, no end-to-end gain). Any rounding change flips near-tie routing (engine-to-engine KL ~0.01 a step), so
+kernels were checked against the old ones on the same input.
+
 ## Qwen4-35B-A3B Q4: decode ~2x (2026-12-05, B580)
 
 UD-Q4_K_XL, 96k context, 4-bit K/V; 86 cache slots of 256 (Q2 fits 129). Baseline 2026-12-04: server short / code /

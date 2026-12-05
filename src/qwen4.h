@@ -2,6 +2,7 @@
 // the GGUF reader, the device layer and the weight formats (quant.h). Architecture: docs/qwen4.md.
 #pragma once
 
+#include "device.h"
 #include "gguf_file.h"
 
 #include <sycl/sycl.hpp>
@@ -158,6 +159,7 @@ private:
     void attend(int il, int T, int pos0, const float * qf, float * att);
     void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
     void attend_xmx(int il, int T, int pos0, const float * qf, float * att);
+    void attend_sx(int il, int T, int pos0, const float * qf, float * att);
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
     // per-query key lists when the selection is on (some query sees more than top_k / pool complete blocks)
@@ -329,7 +331,14 @@ private:
     void ensure_sampler();
     std::unique_ptr<sycl::queue> fq_;  // CPU mode: the cache fills (copy engine)
 
-    void cpu_host(int il, int T, int seq, const sycl::event * rev);
+    // deferred handoff (the trunk pass): layer il's add kernel queued behind a host event, the host computes il's
+    // experts only after queuing layer il + 1's kernels up to its MoE, so the GPU goes on without waiting for them
+    std::unique_ptr<HostEvents> hev_;
+    bool cpu_defer_ = false;
+    int cpu_pend_ = -1, cpu_pend_T_ = 0, cpu_pend_seq_ = 0, cpu_pend_sig_ = 0, hev_i_ = 0;
+    sycl::event cpu_pend_rev_;
+    void cpu_flush();  // the pending layer's CPU part (spin, compute, signal, fills)
+    void cpu_host(int il, int T, int seq, const sycl::event * rev, int sig = -1);
     void fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK);
     void drain_fills();  // every pending fill done (before the host reads or changes the cache)
     std::vector<float> logits_host_;

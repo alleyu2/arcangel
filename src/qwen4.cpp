@@ -10,6 +10,7 @@
 
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
 #include <algorithm>
@@ -1772,9 +1773,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
     const Hp & h = m.hp;
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
-        // prompt chunk: 2048 (~25% faster prompts than 1024) when the hot-expert cache still gets >= 64 slots with its
-        // larger scratch (~385 KB a chunk token), else 1024, else 512. Estimated from the free VRAM before the engine's
-        // allocations (the same terms as the cache sizing below).
+        // prompt chunk: 4096 (+8-9% over 2048 at 8k / 16k on a B580: half the PCIe expert traffic a token; the lent
+        // cache slots hold its scratch, the cache keeps its size; 8192: +2% more, 90 MB left), 2048 (~25% faster prompts
+        // than 1024) when the hot-expert cache still gets >= 64 slots with its larger scratch (~385 KB a chunk token),
+        // else 1024, else 512. Estimated from the free VRAM before the engine's allocations (the same terms as the
+        // cache sizing below).
         const int nL = h.n_layer + (h.has_mtp ? 1 : 0);
         size_t per_slot = 0, maxe = 0;
         int nattn = 0;
@@ -1792,10 +1795,14 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
         chunk = 512;
-        for (int tb : {2048, 1024}) {
+        // 4096 with lending (lend_begin): the cache's own slots (S0) hold the scratch and the staging areas in V of them
+        const double S0 = (fr - margin - kv - other) / (double) per_slot;
+        const double V4 = ((double) 4096 * 385 * 1024 + 2.0 * (h.n_expert - S0) * maxe) / ((double) per_slot - 2.0 * maxe);
+        const bool lend4 = !getenv("Q4_NO_LEND") && S0 < h.n_expert && S0 >= 64 && S0 - V4 >= 32;
+        for (int tb : {4096, 2048, 1024}) {
             const double avail = fr - margin - kv - other - (double) tb * 385 * 1024;
             const double S = (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe);
-            if (S >= 64 || S >= h.n_expert) {
+            if (S >= 64 || S >= h.n_expert || (tb == 4096 && lend4)) {
                 chunk = tb;
                 break;
             }
@@ -2809,13 +2816,13 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
     pf_on_ = bstage_n_ > 0 && T >= pf_min;
-    // stream layer `l`'s uncached experts into staging buffer l % 2 (after the kernels that read it two layers ago)
+    // stream layer `l`'s uncached experts into staging buffer l % 2. The caller makes sure the kernels that read it two
+    // layers ago are done, on the host: a copy queue waiting on a compute queue's event (a barrier) slowed the next
+    // kernels by ~6 ms a layer (Level Zero), 7% of the prompt's time at 4k
     auto prefetch = [&](int l) {
         const Layer & Ll = m_.layers[l];
         const ExpertSizes & es = esz_[l];
         std::vector<int> & idx = pf_idx_[l % 2];
-        const sycl::event after = q_.ext_oneapi_submit_barrier();
-        cq_->ext_oneapi_submit_barrier({after});
         int n = 0;
         for (int e = 0; e < h.n_expert; ++e) {
             idx[e] = -1;
@@ -2831,13 +2838,21 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
     if (pf_on_) prefetch(0);
     for (int il = 0; il < h.n_layer; ++il) {
         const Layer & L = m_.layers[il];
-        if (pf_on_ && il + 1 < h.n_layer) prefetch(il + 1);
+        // the next layer's experts into the buffer layer il - 1 read: once its kernels are done (waited for on the host
+        // while this layer's attention runs)
+        const bool pf = pf_on_ && il + 1 < h.n_layer;
+        sycl::event prev_done;
+        if (pf) prev_done = q_.ext_oneapi_submit_barrier();
         if (il == h.ple_layer) ple_b(T, pos0, b_res_);
         hc_mix_b(T, b_res_, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, b_mixed_, b_inj_);
         tick(1);
         if (h.recurrent[il]) deltanet_b(il, T, b_mixed_, b_out_);
         else qsa_b(il, T, pos0, b_mixed_, b_out_);
         tick(h.recurrent[il] ? 2 : 3);
+        if (pf) {
+            prev_done.wait();
+            prefetch(il + 1);
+        }
         hc_combine_b(T, b_res_, b_out_, b_inj_);
         hc_mix_b(T, b_res_, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, b_mixed_, b_inj_);
         tick(1);
@@ -4060,6 +4075,167 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
     });
 }
 
+// prompt attention on the matrix units, any K/V format: a work-group of 2 sub-groups per (query, KV head), its 8 query
+// heads the 8 rows of the XMX tiles (the query's own key list in list mode, so no tile is shared between queries);
+// sub-group s owns dims [128 s, 128 s + 128): its part of Q.K (the two parts added through local memory) and of the
+// output. 32 keys a step, a lane per key: its K / V rows unpacked 16 dims at a time into f16 rows in local memory
+// (B col-major for K^T, row-major for V), the online softmax on the score registers (computed by both sub-groups).
+// 256 registers a thread (the output accumulators). Against the scalar kernel (attend_dec in 16-query pieces), 8k
+// prompt in 4096-token chunks: 1042 -> 790 ms a chunk in list mode, 288 -> 222 dense (one sub-group a pair: 880; 128
+// registers: spills, 1870)
+#ifndef SXGRF
+#define SXGRF 256
+#endif
+void Engine::attend_sx(int il, int T, int pos0, const float * qf, float * att) {
+    const Hp & h = m_.hp;
+    const int NH = h.n_head, NKV = h.n_head_kv;
+    if (NH / NKV != 8 || h.head_dim != 256) throw std::runtime_error("qwen4: attention shape");
+    const uint8_t * Kc = kc_[il], * Vc = vc_[il];
+    const int bits = kv_bits_;
+    const size_t rb = kv_rb(bits);
+    const int32_t * sel = sel_on_ ? sel_ : nullptr, * seln = sel_n_;
+    const int LM = SEL_MAX;
+    const float scale = 1.0f / 16.0f;  // 1 / sqrt(256)
+    namespace syclex = sycl::ext::oneapi::experimental;
+    using H16 = sycl::vec<sycl::half, 16>;
+    q_.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::half, 1> sq(8 * 256, cgh);  // q rows, scaled
+        sycl::local_accessor<H16, 1> skt(2 * 32, cgh);         // per sub-group: K [32 keys][16 dims] (B col-major)
+        sycl::local_accessor<H16, 1> svt(2 * 32, cgh);         // per sub-group: V [32 keys][16 dims] (B row-major)
+        sycl::local_accessor<float, 1> ss(2 * 2 * 128, cgh);   // per sub-group: its partial scores (2 tiles 8 x 16)
+        sycl::local_accessor<sycl::half, 1> sp(2 * 8 * 32, cgh);  // per sub-group: probabilities
+        cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * 32, 32), syclex::properties{sycl::ext::intel::experimental::grf_size<SXGRF>},
+                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const auto grp = it.get_group();
+            const int gi = (int) it.get_group(0), L = (int) it.get_local_id(0), lane = L % 16, sgi = L / 16;
+            const int t = gi / NKV, kvh = gi % NKV, dbase = sgi * 128;
+            const int n = sel ? seln[t] : pos0 + t + 1;
+            const int32_t * sl = sel ? sel + (size_t) t * LM : nullptr;
+            const float * qrow = qf + (size_t) t * NH * 512 + (size_t) kvh * 8 * 512;
+            for (int i = L; i < 8 * 256; i += 32) sq[i] = (sycl::half) (qrow[(i / 256) * 512 + i % 256] * scale);
+            auto pq = sq.template get_multi_ptr<sycl::access::decorated::no>();
+            auto pk = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>((sycl::half *) &skt[sgi * 32]);
+            auto pv = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>((sycl::half *) &svt[sgi * 32]);
+            auto pss = ss.template get_multi_ptr<sycl::access::decorated::no>();
+            auto pp = sp.template get_multi_ptr<sycl::access::decorated::no>() + sgi * 256;
+            sycl::group_barrier(grp);
+            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> o[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xmx::joint_matrix_fill(sg, o[j], 0.0f);
+            float m[8], lsum[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                m[r] = -INFINITY;
+                lsum[r] = 0.0f;
+            }
+            for (int k0 = 0; k0 < n; k0 += 32) {
+                const bool va_ok = k0 + lane < n, vb_ok = k0 + 16 + lane < n;
+                const int ka = va_ok ? (sl ? sl[k0 + lane] : k0 + lane) : 0;
+                const int kb = vb_ok ? (sl ? sl[k0 + 16 + lane] : k0 + 16 + lane) : 0;
+                const uint8_t * Ka = Kc + ((size_t) ka * NKV + kvh) * rb, * Kb = Kc + ((size_t) kb * NKV + kvh) * rb;
+                const uint8_t * Va = Vc + ((size_t) ka * NKV + kvh) * rb, * Vb = Vc + ((size_t) kb * NKV + kvh) * rb;
+                xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> sc0, sc1;
+                xmx::joint_matrix_fill(sg, sc0, 0.0f);
+                xmx::joint_matrix_fill(sg, sc1, 0.0f);
+                for (int kk = 0; kk < 8; ++kk) {
+                    float a[16], b[16];
+                    kv_get16(Ka, bits, dbase + kk * 16, a);
+                    kv_get16(Kb, bits, dbase + kk * 16, b);
+                    H16 wa, wb;
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) {
+                        wa[e] = (sycl::half) (va_ok ? a[e] : 0.0f);
+                        wb[e] = (sycl::half) (vb_ok ? b[e] : 0.0f);
+                    }
+                    skt[sgi * 32 + lane] = wa;
+                    skt[sgi * 32 + 16 + lane] = wb;
+                    sycl::group_barrier(sg);
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
+                    xmx::joint_matrix_load(sg, ma, pq + dbase + kk * 16, 256);
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::col_major> mb0, mb1;
+                    xmx::joint_matrix_load(sg, mb0, pk, 16);
+                    xmx::joint_matrix_load(sg, mb1, pk + 256, 16);
+                    xmx::joint_matrix_mad(sg, sc0, ma, mb0, sc0);
+                    xmx::joint_matrix_mad(sg, sc1, ma, mb1, sc1);
+                    sycl::group_barrier(sg);
+                }
+                xmx::joint_matrix_store(sg, sc0, pss + sgi * 256, 16, xmx::layout::row_major);
+                xmx::joint_matrix_store(sg, sc1, pss + sgi * 256 + 128, 16, xmx::layout::row_major);
+                sycl::group_barrier(grp);
+                float s0[8], s1[8];
+                {
+                    int r = 0;
+                    xmx::joint_matrix_apply(sg, sc0, [&](float & x) { s0[r++] = x; });
+                    r = 0;
+                    xmx::joint_matrix_apply(sg, sc1, [&](float & x) { s1[r++] = x; });
+                }
+                const int oth = (1 - sgi) * 256;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {  // (the sub-groups add the two parts in the same order: identical scores)
+                    const float o0 = ss[oth + r * 16 + lane], o1 = ss[oth + 128 + r * 16 + lane];
+                    s0[r] = sgi == 0 ? s0[r] + o0 : o0 + s0[r];
+                    s1[r] = sgi == 0 ? s1[r] + o1 : o1 + s1[r];
+                }
+                sycl::group_barrier(grp);  // ss is rewritten next step
+                float al[8];
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float x0 = va_ok ? s0[r] : -INFINITY, x1 = vb_ok ? s1[r] : -INFINITY;
+                    const float mn = sycl::fmax(m[r], sycl::reduce_over_group(sg, sycl::fmax(x0, x1), sycl::maximum<float>()));
+                    const float p0 = va_ok ? sycl::exp(x0 - mn) : 0.0f, p1 = vb_ok ? sycl::exp(x1 - mn) : 0.0f;
+                    pp[r * 32 + lane] = (sycl::half) p0;
+                    pp[r * 32 + 16 + lane] = (sycl::half) p1;
+                    al[r] = m[r] == -INFINITY ? 0.0f : sycl::exp(m[r] - mn);
+                    lsum[r] = lsum[r] * al[r] + sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
+                    m[r] = mn;
+                }
+                sycl::group_barrier(sg);
+                xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> pa0, pa1;
+                xmx::joint_matrix_load(sg, pa0, pp, 32);
+                xmx::joint_matrix_load(sg, pa1, pp + 16, 32);
+#pragma unroll
+                for (int nn = 0; nn < 8; ++nn) {
+                    float a[16], b[16];
+                    kv_get16(Va, bits, dbase + nn * 16, a);
+                    kv_get16(Vb, bits, dbase + nn * 16, b);
+                    H16 wa, wb;
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) {
+                        wa[e] = (sycl::half) (va_ok ? a[e] : 0.0f);
+                        wb[e] = (sycl::half) (vb_ok ? b[e] : 0.0f);
+                    }
+                    svt[sgi * 32 + lane] = wa;
+                    svt[sgi * 32 + 16 + lane] = wb;
+                    sycl::group_barrier(sg);
+                    int r = 0;
+                    xmx::joint_matrix_apply(sg, o[nn], [&](float & x) { x *= al[r++]; });
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::row_major> vb0, vb1;
+                    xmx::joint_matrix_load(sg, vb0, pv, 16);
+                    xmx::joint_matrix_load(sg, vb1, pv + 256, 16);
+                    xmx::joint_matrix_mad(sg, o[nn], pa0, vb0, o[nn]);
+                    xmx::joint_matrix_mad(sg, o[nn], pa1, vb1, o[nn]);
+                    sycl::group_barrier(sg);
+                }
+            }
+            float inv[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) inv[r] = lsum[r] > 0.0f ? 1.0f / lsum[r] : 0.0f;
+#pragma unroll
+            for (int nn = 0; nn < 8; ++nn) {
+                const int d0 = dbase + nn * 16;
+                sycl::ext::intel::experimental::matrix::joint_matrix_apply(sg, o[nn], [&](float & x, size_t row, size_t col) {
+                    const float gt = qrow[(size_t) row * 512 + 256 + d0 + col];
+                    x = x * inv[row] * (1.0f / (1.0f + sycl::exp(-gt)));
+                });
+                auto po = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                    att + ((size_t) t * NH + (size_t) kvh * 8) * 256 + d0);
+                xmx::joint_matrix_store(sg, o[nn], po, 256, xmx::layout::row_major);
+            }
+        });
+    });
+}
+
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
@@ -4357,6 +4533,8 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     float * att = b_d_;
     if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16) {
         attend_xmx(il, T, pos0, qf, att);
+    } else if (T > 16 && !getenv("Q4_OLD_ATT2") && !getenv("Q4_OLD_ATT")) {
+        attend_sx(il, T, pos0, qf, att);  // Q4_OLD_ATT2: the scalar kernel in 16-query pieces (below)
     } else if (T <= 16 || !getenv("Q4_OLD_ATT")) {
         const int NH = h.n_head, HDm = h.head_dim;
         for (int t0 = 0; t0 < T; t0 += 16)
@@ -6256,10 +6434,17 @@ struct UOut {
     int32_t * nu = nullptr;
 };
 
+struct TopkPre {  // thread e's cache map, slot and score entries, loaded at the kernel's start (latency hidden)
+    int cm = 0, se = -1;
+    float sc = 0.0f;
+    bool on = false;
+};
+
 // the selection and cache part of k_ftopk2 for one work-group of 256 (router logits lg read with device atomics when
 // coherent: written by other work-groups of the same launch)
 inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool coherent, int32_t * ids, float * wts, const uint8_t ** pg,
-                      const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C, const TopkSlm & S, const UOut U = UOut{}) {
+                      const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C, const TopkSlm & S, const UOut U = UOut{},
+                      const TopkPre pre = TopkPre{}) {
     constexpr int NE = 256;
     const auto grp = it.get_group();
     const int e = (int) it.get_local_id(0);
@@ -6270,8 +6455,8 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(*const_cast<float *>(lg + i));
         return a.load();
     };
-    S.cm[e] = C.cmap[e];
-    S.se[e] = e < C.S ? C.slote[e] : -1;
+    S.cm[e] = pre.on ? pre.cm : C.cmap[e];
+    S.se[e] = pre.on ? pre.se : e < C.S ? C.slote[e] : -1;
     S.used[e] = 0;
     S.prot[e] = 0;
     if (e == 0) S.nj[0] = 0;
@@ -6343,7 +6528,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
     sycl::group_barrier(grp);
     float dec = 1.0f;
     for (int t = 0; t < T; ++t) dec *= C.decay;
-    const float sc = C.score[e] * dec + (float) S.used[e];
+    const float sc = (pre.on ? pre.sc : C.score[e]) * dec + (float) S.used[e];
     C.score[e] = sc;
     S.scs[e] = sc;
     sycl::group_barrier(grp);
@@ -6354,11 +6539,19 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const bool miss = S.used[e] > 0 && S.cm[e] < 0 && !C.forcehit;
         missd = miss;
         const int nmiss = sycl::reduce_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-        if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm)
+        if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm); listed in
+                       // index order first, then each ranked among the misses only (was a loop over all 256)
+            const int mi = sycl::exclusive_scan_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
+            if (miss) S.ul[mi] = e;
+            sycl::group_barrier(grp);
             if (miss) {
                 int mr = 0;
                 const float sc = S.scs[e];
-                for (int j = 0; j < 256; ++j) mr += S.used[j] > 0 && S.cm[j] < 0 && (S.scs[j] > sc || (S.scs[j] == sc && j < e));
+                for (int j = 0; j < nmiss; ++j) {
+                    const int o = S.ul[j];
+                    const float so = S.scs[o];
+                    mr += so > sc || (so == sc && o < e);
+                }
                 S.ml[mr] = e;
             }
         } else {
@@ -6477,8 +6670,12 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
     const size_t rb = gi.row_bytes;
     const int cols = (int) gi.ne[0];
     if (gi.ktype != q::F32 || gsh.ktype != q::F32 || gi.ne[1] != NE) throw std::runtime_error("qwen4 fused: router format");
-    static const bool cohs = getenv("Q4_PLAIN_LG") == nullptr;
+    // the tail reads the other work-groups' logits with plain loads after its acquire fence (Q4_ATOMIC_LG: one atomic
+    // load each, 0.11 ms a 2-token check slower)
+    static const bool cohs = getenv("Q4_ATOMIC_LG") != nullptr;
     const bool coh = cohs;
+    static const bool preoff_s = getenv("Q4_NO_TPRE") != nullptr;
+    const bool preoff = preoff_s;
     return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(16 * NT, cgh), p(NE, cgh), scs(NE, cgh);
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh), last(1, cgh);
@@ -6490,6 +6687,14 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
             const int sgid = (int) sg.get_group_id()[0], rl = sgid / KS, ks = sgid % KS, lane = (int) sg.get_local_id()[0];
             const int r = (int) it.get_group(0) * RPG + rl;
             const bool slx = cols == 2048;
+            TopkPre pre;  // every work-group (the last one runs the tail): the loads overlap the matrix-vector work
+            if (!preoff) {
+                const int e = (int) it.get_local_id(0);
+                pre.cm = C.cmap[e];
+                pre.se = e < C.S ? C.slote[e] : -1;
+                pre.sc = C.score[e];
+                pre.on = true;
+            }
             if (slx) {
                 for (int i = (int) it.get_local_id(0); i < T * 512; i += 256)
                     xs4[i] = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
@@ -6537,7 +6742,7 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
             if (it.get_local_id(0) == 0) *counter = 0u;
             const TopkSlm S{&p[0], &scs[0], &cm[0], &se[0], &used[0], &prot[0], &sid[0], &nj[0], &wsel[0], &ml[0], &upos[0], &ul[0]};
-            topk_body(it, T, lg, coh, ids, wts, pg, pu, pd, sgate, C, S, U);
+            topk_body(it, T, lg, coh, ids, wts, pg, pu, pd, sgate, C, S, U, pre);
         });
     });
 }
@@ -7419,6 +7624,10 @@ void Engine::fused_alloc() {
 
             fill_ev_.resize(nld_);
             fill_pend_.assign(nld_, 0);
+            if (!getenv("Q4_NO_PRESUB")) {
+                hev_ = std::make_unique<HostEvents>(q_, 2);
+                if (!hev_->ok()) hev_.reset();
+            }
             std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
         }
     }
@@ -7552,7 +7761,13 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
 
 // CPU mode, the host's part of layer il's MoE: wait for the router's flag (seq), compute the missing experts, queue
 // the kernel that adds them, and the admitted experts' copies into their slots
-void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
+void Engine::cpu_flush() {
+    const int il = cpu_pend_;
+    cpu_pend_ = -1;
+    cpu_host(il, cpu_pend_T_, cpu_pend_seq_, &cpu_pend_rev_, cpu_pend_sig_);
+}
+
+void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev, int sig) {
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const ExpertSizes & es = esz_[il];
@@ -7561,6 +7776,9 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
     static double tw = 0, tc = 0, nexp = 0;
     static int np = 0;
     const auto c0 = std::chrono::steady_clock::now();
+    static std::chrono::steady_clock::time_point lastexit{};
+    static double tsub = 0;
+    if (cprof && il > 0) tsub += std::chrono::duration<double, std::micro>(c0 - lastexit).count();
     {  // spin on the sequence number (an event wait takes tens of us to return); a full wait if it never comes
         std::atomic_ref<int32_t> sq(cpuj_host_[CPUJ_INTS]);
         int spins = 0;
@@ -7579,9 +7797,17 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
     if (nc > 0) {
         const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
         cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
-        const float * cy = cy_host_;
-        float * o = f_out_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+        if (sig < 0) {
+            const float * cy = cy_host_;
+            float * o = f_out_;
+            q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+        }
+    } else if (sig >= 0) {
+        std::memset(cy_host_, 0, (size_t) T * D * sizeof(float));  // the queued add kernel reads it
+    }
+    if (sig >= 0) {  // the add kernel (queued behind this event) and everything after it go on
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        hev_->signal(sig);
     }
     if (cprof) {
         const auto c2 = std::chrono::steady_clock::now();
@@ -7589,8 +7815,8 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
         tc += std::chrono::duration<double, std::micro>(c2 - c1).count();
         nexp += nc;
         if (++np % (40 * 32) == 0) {
-            std::fprintf(stderr, "cpu moe a layer (T=%d): wait %.1f us, compute %.1f us, %.2f experts\n", T, tw / 1280, tc / 1280, nexp / 1280);
-            tw = tc = nexp = 0;
+            std::fprintf(stderr, "cpu moe a layer (T=%d): wait %.1f us, compute %.1f us, %.2f experts, host submit %.1f us\n", T, tw / 1280, tc / 1280, nexp / 1280, tsub / 1248);
+            tw = tc = nexp = tsub = 0;
         }
     }
     const int32_t * jb = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
@@ -7607,12 +7833,14 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
         fill_ev_[il] = ev;
         fill_pend_[il] = 1;
     }
+    if (cprof) lastexit = std::chrono::steady_clock::now();
 }
 
 // the fused MoE of layer il for T tokens: router + top-k (+ the device-managed cache), the experts' gate-up and down
 // with the shared expert's, the CPU's part in CPU mode. Input f_mixed_ (and its int8 copy f_q_ / f_qd_ / f_qs_), output
 // f_out_. The trunk layers' and (CPU mode) the MTP block's.
 void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK) {
+    if (cpu_pend_ >= 0) cpu_flush();  // the previous layer's CPU part, now that this layer's first kernels are queued
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int D = h.n_embd;
@@ -7738,7 +7966,22 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
             // the host queues when they are done (a kernel cannot wait for the host: host memory writes are not
             // seen while it runs, and a copy into device memory on another queue did not arrive in time)
             if (rec) rec->cut(2000 + il);  // the host's part between graph segments
-            else cpu_host(il, T, C.seq, &rev);
+            else if (cpu_defer_) {
+                const int k = hev_i_;
+                hev_i_ ^= 1;
+                const sycl::event e = hev_->arm(k);
+                const float * cy = cy_host_;
+                float * o = f_out_;
+                q_.submit([&](sycl::handler & hh) {
+                    hh.depends_on(e);
+                    hh.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+                });
+                cpu_pend_ = il;
+                cpu_pend_T_ = T;
+                cpu_pend_seq_ = C.seq;
+                cpu_pend_rev_ = rev;
+                cpu_pend_sig_ = k;
+            } else cpu_host(il, T, C.seq, &rev);
             MK("moe cpu");
         }
     } else {
@@ -7857,6 +8100,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         hcupmix(q_, T, lo, 264, up, f_xn_, f_mixed_, xq, xd, xs);
         MK("hc upmix");
     };
+    static const bool nodefer = getenv("Q4_KPROF") || getenv("Q4_ROUTE_LOG") || getenv("Q4_PRED_LOG") || getenv("Q4_IDXPROF");
+    cpu_defer_ = hev_ && !rec && !nodefer;  // the deferred handoff (developer aids that wait inside the pass: off)
     for (int il = 0; il < h.n_layer; ++il) {
         const Layer & L = m_.layers[il];
         if (il == h.ple_layer && !sk_ple) {
@@ -8091,6 +8336,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         add_out = f_out_;
         add_inj = f_lo_f_ + 256;
     }
+    if (cpu_pend_ >= 0) cpu_flush();
+    cpu_defer_ = false;
     // the final residual (the MTP block's input) and the output mixer, head, argmax
     if (pd1) {
         hcpd(q_, T, rc, ro, add_out, add_inj, 264, m_.out_hc_norm.f32(), f_xn_, m_.out_hc_down, f_lo_a_, 264, 1.0f / (float) h.hc, eps);

@@ -187,6 +187,150 @@ __attribute__((target("avx2,fma,f16c"))) void row_q6(const uint8_t * mat, int R,
     for (int t = 0; t < nt; ++t) out[t] += res[t];
 }
 
+// ---- two rows at a time (gate + up of one row, or two down rows): the activations loaded once for both, the scales
+// broadcast from small per-superblock tables, the min / offset terms folded into the accumulators
+
+// a Q4_KE / Q5_KE block's 32 values (nibbles + high bits): one broadcast load, a per-lane shift
+template <bool Q5>
+__attribute__((target("avx2,fma"))) inline __m256i dec45(const uint8_t * nib, const uint8_t * qh) {
+    const __m256i v = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) nib));
+    __m256i w = _mm256_and_si256(_mm256_srlv_epi64(v, _mm256_set_epi64x(4, 4, 0, 0)), _mm256_set1_epi8(0x0F));
+    if constexpr (Q5) {
+        const __m256i sh = _mm256_set_epi64x(0x0303030303030303ll, 0x0202020202020202ll, 0x0101010101010101ll, 0);
+        const __m256i bm = _mm256_set1_epi64x(0x8040201008040201ll);
+        const __m256i b = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_castps_si256(_mm256_broadcast_ss((const float *) qh)), sh), bm);
+        w = _mm256_or_si256(w, _mm256_and_si256(_mm256_cmpeq_epi8(b, bm), _mm256_set1_epi8(0x10)));
+    }
+    return w;
+}
+
+// the 8 six-bit scales of a superblock as int16 pairs (s | s << 16), the mins x dm as floats
+__attribute__((target("avx2,fma,f16c"))) inline void sb_scales45(const uint8_t * h, uint32_t sc2[8], __m256 & mv) {
+    alignas(16) uint8_t sc[8], mn[8];
+    unpack_k4(h + 4, sc, mn);
+    const __m256i s = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) sc));
+    _mm256_store_si256((__m256i *) sc2, _mm256_or_si256(s, _mm256_slli_epi32(s, 16)));
+    mv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) mn))), _mm256_set1_ps(h2f(h + 2)));
+}
+
+template <bool Q5, int nt>
+__attribute__((target("avx2,fma,f16c"))) void rows2_q45(const uint8_t * m0, const uint8_t * m1, int R, int cols, int r0, int r1, const XK * x,
+                                                         float * o0, float * o1) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * n0 = m0 + (size_t) r0 * nb * 16, * n1 = m1 + (size_t) r1 * nb * 16;
+    const uint8_t * q0 = Q5 ? m0 + (size_t) R * nb * 16 + (size_t) r0 * nb * 4 : nullptr;
+    const uint8_t * q1 = Q5 ? m1 + (size_t) R * nb * 16 + (size_t) r1 * nb * 4 : nullptr;
+    const uint8_t * h0 = m0 + (size_t) R * nb * (Q5 ? 20 : 16) + (size_t) r0 * nsb * 16;
+    const uint8_t * h1 = m1 + (size_t) R * nb * (Q5 ? 20 : 16) + (size_t) r1 * nsb * 16;
+    __m256 a0[nt], a1[nt], mn0[nt], mn1[nt];  // the scaled sums and (apart, as row_q45: the same rounding) the min terms
+    for (int t = 0; t < nt; ++t) a0[t] = a1[t] = mn0[t] = mn1[t] = _mm256_setzero_ps();
+    alignas(32) uint32_t s0[8], s1[8];
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        __m256 mv0, mv1;
+        sb_scales45(h0 + sb * 16, s0, mv0);
+        sb_scales45(h1 + sb * 16, s1, mv1);
+        __m256 b0[nt], b1[nt];
+        for (int t = 0; t < nt; ++t) b0[t] = b1[t] = _mm256_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            const size_t ib = sb * 8 + j;
+            const __m256i w0 = dec45<Q5>(n0 + ib * 16, Q5 ? q0 + ib * 4 : nullptr);
+            const __m256i w1 = dec45<Q5>(n1 + ib * 16, Q5 ? q1 + ib * 4 : nullptr);
+            const __m256i c0 = _mm256_set1_epi32((int) s0[j]), c1 = _mm256_set1_epi32((int) s1[j]);
+            for (int t = 0; t < nt; ++t) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+                const __m256 xd = _mm256_broadcast_ss(x[t].d + ib);
+                b0[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w0, xv), c0)), xd, b0[t]);
+                b1[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w1, xv), c1)), xd, b1[t]);
+            }
+        }
+        const __m256 d0 = _mm256_set1_ps(h2f(h0 + sb * 16)), d1 = _mm256_set1_ps(h2f(h1 + sb * 16));
+        for (int t = 0; t < nt; ++t) {
+            const __m256 fs = _mm256_loadu_ps(x[t].fs + sb * 8);
+            a0[t] = _mm256_fmadd_ps(b0[t], d0, a0[t]);
+            a1[t] = _mm256_fmadd_ps(b1[t], d1, a1[t]);
+            mn0[t] = _mm256_fmadd_ps(mv0, fs, mn0[t]);
+            mn1[t] = _mm256_fmadd_ps(mv1, fs, mn1[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float r0 = hsum(a0[t]) - hsum(mn0[t]), r1 = hsum(a1[t]) - hsum(mn1[t]);
+        o0[t] += r0;
+        o1[t] += r1;
+    }
+}
+
+// Q6_KE, two rows of one matrix; the scales of a superblock as int16 pairs, a block's two (16 values each) by a permute
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void rows2_q6(const uint8_t * mat, int R, int cols, int r0, const XK * x, float * o0, float * o1) {
+    const size_t nsb = cols / 256;
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m2 = _mm256_set1_epi8(0x03);
+    __m256 a[2][nt], f[2][nt];  // the scaled sums and (apart, as row_q6) the offset terms
+    for (int k = 0; k < 2; ++k)
+        for (int t = 0; t < nt; ++t) a[k][t] = f[k][t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        for (int k = 0; k < 2; ++k) {
+            const int r = r0 + k;
+            const uint8_t * l0 = mat + (size_t) r * nsb * 128 + sb * 128;
+            const uint8_t * hq = mat + (size_t) R * nsb * 128 + (size_t) r * nsb * 64 + sb * 64;
+            const uint8_t * s = mat + (size_t) R * nsb * 192 + (size_t) r * nsb * 18 + sb * 18;
+            const __m128i s8 = _mm_loadu_si128((const __m128i *) s);
+            const __m256i s16 = _mm256_cvtepi8_epi16(s8);
+            const __m256i slo = _mm256_unpacklo_epi16(s16, s16), shi = _mm256_unpackhi_epi16(s16, s16);  // 32-bit lanes: [s0-3|s8-11], [s4-7|s12-15]
+            __m256 bsum[nt];
+            for (int t = 0; t < nt; ++t) bsum[t] = _mm256_setzero_ps();
+            for (int n = 0; n < 2; ++n) {
+                const __m256i la = _mm256_loadu_si256((const __m256i *) (l0 + n * 64));
+                const __m256i lb = _mm256_loadu_si256((const __m256i *) (l0 + n * 64 + 32));
+                const __m256i hw = _mm256_loadu_si256((const __m256i *) (hq + n * 32));
+                for (int qq = 0; qq < 4; ++qq) {
+                    const __m256i lo = qq == 0 ? _mm256_and_si256(la, m4) : qq == 1 ? _mm256_and_si256(lb, m4)
+                                     : qq == 2 ? _mm256_and_si256(_mm256_srli_epi16(la, 4), m4) : _mm256_and_si256(_mm256_srli_epi16(lb, 4), m4);
+                    const __m256i w = _mm256_or_si256(lo, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hw, 2 * qq), m2), 4));
+                    const int kb = n * 4 + qq;  // block in the superblock: scales 2 kb, 2 kb + 1
+                    const int lane = (kb & 3) < 2 ? 0 : 1, base = (kb >= 4 ? 4 : 0) + 2 * (kb & 1);
+                    const __m256i idx = _mm256_set_epi32(base + 1, base + 1, base + 1, base + 1, base, base, base, base);
+                    const __m256i scv = _mm256_permutevar8x32_epi32(lane ? shi : slo, idx);
+                    const size_t ib = sb * 8 + kb;
+                    for (int t = 0; t < nt; ++t) {
+                        const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+                        bsum[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(w, xv), scv)), _mm256_broadcast_ss(x[t].d + ib), bsum[t]);
+                    }
+                }
+            }
+            const float d = h2f(s + 16);
+            const __m256 sl = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s8)), sh = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s8, 8)));
+            const __m256 dv = _mm256_set1_ps(d), d32 = _mm256_set1_ps(32.0f * d);
+            for (int t = 0; t < nt; ++t) {
+                const __m256 o = _mm256_fmadd_ps(sl, _mm256_loadu_ps(x[t].ds16 + sb * 16), _mm256_mul_ps(sh, _mm256_loadu_ps(x[t].ds16 + sb * 16 + 8)));
+                a[k][t] = _mm256_fmadd_ps(bsum[t], dv, a[k][t]);
+                f[k][t] = _mm256_fmadd_ps(o, d32, f[k][t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float r0 = hsum(a[0][t]) - hsum(f[0][t]), r1 = hsum(a[1][t]) - hsum(f[1][t]);
+        o0[t] += r0;
+        o1[t] += r1;
+    }
+}
+
+template <int nt> void rows2_t(uint32_t fmt, const uint8_t * m0, const uint8_t * m1, int R, int cols, int r0, int r1, const XK * x, float * o0, float * o1) {
+    if (fmt == Q4_KE) rows2_q45<false, nt>(m0, m1, R, cols, r0, r1, x, o0, o1);
+    else if (fmt == Q5_KE) rows2_q45<true, nt>(m0, m1, R, cols, r0, r1, x, o0, o1);
+    else rows2_q6<nt>(m0, R, cols, r0, x, o0, o1);  // Q6 (down only): rows r0, r0 + 1 of m0
+}
+
+// gate row r and up row r (m1 = u, r1 = r), or down rows r, r + 1 (m1 = m0, r1 = r + 1)
+void rows2(uint32_t fmt, const uint8_t * m0, const uint8_t * m1, int R, int cols, int r0, int r1, int nt, const XK * x, float * o0, float * o1) {
+    switch (nt) {
+        case 1: rows2_t<1>(fmt, m0, m1, R, cols, r0, r1, x, o0, o1); break;
+        case 2: rows2_t<2>(fmt, m0, m1, R, cols, r0, r1, x, o0, o1); break;
+        case 3: rows2_t<3>(fmt, m0, m1, R, cols, r0, r1, x, o0, o1); break;
+        case 4: rows2_t<4>(fmt, m0, m1, R, cols, r0, r1, x, o0, o1); break;
+        default: break;
+    }
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
     if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
     else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
@@ -241,6 +385,7 @@ bool CpuMoe::supports(uint32_t g, uint32_t d) {
 }
 
 CpuMoe::CpuMoe(int threads) {
+    old_ = getenv("Q4_CPU_OLD") != nullptr;
     if (threads <= 0) threads = getenv("Q4_CPU_THREADS") ? atoi(getenv("Q4_CPU_THREADS")) : 0;
     if (threads <= 0) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
     for (int i = 1; i < threads; ++i) workers_.emplace_back([this] { worker(); });
@@ -322,8 +467,12 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             }
             for (int r = r0; r < r0 + RC; ++r) {
                 float gv[4] = {}, uv[4] = {};
-                row_dot(L.gfmt, g, FF, D, r, nt, xk, gv);
-                row_dot(L.gfmt, u, FF, D, r, nt, xk, uv);
+                if (old_) {
+                    row_dot(L.gfmt, g, FF, D, r, nt, xk, gv);
+                    row_dot(L.gfmt, u, FF, D, r, nt, xk, uv);
+                } else {
+                    rows2(L.gfmt, g, u, FF, D, r, r, nt, xk, gv, uv);
+                }
                 for (int k = 0; k < nt; ++k) act_[((size_t) j * T + tl[j][k]) * FF + r] = gv[k] / (1.0f + std::exp(-gv[k])) * uv[k];
             }
         }
@@ -344,6 +493,34 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
     // down: 32-row chunks of the output, every expert's row for every token it serves
     constexpr int DC = 32;
     parallel(D / DC, [&](int b, int e) {
+        if (!old_ && (L.dfmt == Q6_KE || L.dfmt == Q5_KE || L.dfmt == Q4_KE)) {
+            for (int c = b; c < e; ++c)
+                for (int i = c * DC; i < (c + 1) * DC; i += 2) {
+                    float acc0[4] = {}, acc1[4] = {};
+                    for (int j = 0; j < n; ++j) {
+                        const int nt = ntl[j];
+                        XK xk[4];
+                        for (int k = 0; k < nt; ++k) {
+                            const size_t row = (size_t) j * T + tl[j][k];
+                            xk[k] = {aq_.data() + row * FF, ad_.data() + row * FF / 32, ab_.data() + row * FF / 16, ab32_.data() + row * FF / 32,
+                                     afs_.data() + row * FF / 32, ads_.data() + row * FF / 16};
+                        }
+                        float v0[4] = {}, v1[4] = {};
+                        const uint8_t * dm = L.d + (size_t) ids[j] * L.ds;
+                        rows2(L.dfmt, dm, dm, D, FF, i, i + 1, nt, xk, v0, v1);
+                        for (int k = 0; k < nt; ++k) {
+                            const float wt = w[j * ldw + tl[j][k]];
+                            acc0[tl[j][k]] += wt * v0[k];
+                            acc1[tl[j][k]] += wt * v1[k];
+                        }
+                    }
+                    for (int t = 0; t < T; ++t) {
+                        y[(size_t) t * D + i] = acc0[t];
+                        y[(size_t) t * D + i + 1] = acc1[t];
+                    }
+                }
+            return;
+        }
         for (int c = b; c < e; ++c)
             for (int i = c * DC; i < (c + 1) * DC; ++i) {
                 float acc[4] = {};

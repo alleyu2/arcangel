@@ -112,6 +112,29 @@ int main(int argc, char ** argv) {
         }
         std::printf("step %d logits: llama.cpp top %zu (p=%.3f), engine top %zu (p=%.3f), KL %.5f -> %s\n", s, br, pr[br], be, pe[be], kl,
                     br == be && kl < 0.02 ? "MATCH" : "MISMATCH");
+        // Q4_LG_SAVE=dir: keep this run's logits; Q4_LG_CMP=dir: compare with a kept run (KL of this run from it, the
+        // largest logit difference): a change's own numerical effect, without the reference's noise
+        const std::string ef = "/e" + std::to_string(s) + ".bin";
+        if (const char * d = getenv("Q4_LG_SAVE")) {
+            if (FILE * f = std::fopen((d + ef).c_str(), "wb")) {
+                std::fwrite(lg.data(), sizeof(float), lg.size(), f);
+                std::fclose(f);
+            }
+        }
+        if (const char * d = getenv("Q4_LG_CMP")) {
+            std::vector<float> o(lg.size());
+            FILE * f = std::fopen((d + ef).c_str(), "rb");
+            if (f && std::fread(o.data(), sizeof(float), o.size(), f) == o.size()) {
+                auto po = softmax(o.data(), o.size()), pn = softmax(lg.data(), lg.size());
+                double k2 = 0, md = 0;
+                for (size_t i = 0; i < o.size(); ++i) {
+                    if (po[i] > 0) k2 += po[i] * std::log(po[i] / std::max(pn[i], 1e-30));
+                    md = std::max(md, (double) std::fabs(o[i] - lg[i]));
+                }
+                std::printf("step %d vs kept run: KL %.3g, max logit diff %.3g\n", s, k2, md);
+            }
+            if (f) std::fclose(f);
+        }
         return (int) br;
     };
 

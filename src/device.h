@@ -33,6 +33,25 @@ std::vector<sycl::device> level_zero_gpus();
 std::vector<int> tp_pick_devices();
 sycl::queue make_queue_in(const sycl::context & ctx, const sycl::device & dev, bool profiling = false);
 
+// Level Zero events the host signals, as SYCL events a kernel can depend on: kernels queued behind one wait on the GPU
+// (no host round trip) and start ~4 us after signal(). Resolved at run time like the other Level Zero calls; ok() is
+// false when the loader or the backend does not offer them.
+class HostEvents {
+public:
+    HostEvents(const sycl::queue & q, int n);
+    ~HostEvents();
+    HostEvents(const HostEvents &) = delete;
+    HostEvents & operator=(const HostEvents &) = delete;
+    bool ok() const { return pool_ != nullptr; }
+    sycl::event arm(int i);  // reset event i (nothing may still wait on it) and return it for depends_on
+    void signal(int i);
+
+private:
+    sycl::context ctx_;
+    void * pool_ = nullptr;
+    std::vector<void *> ev_;
+};
+
 // The prompt chunks to try, largest first, when none is set (the first whose buffers fit is used). 2048 only on big
 // discrete chips (>= 32 Xe-cores): +4.5% prompt reading on two Arc Pro B70s (issue #13), no gain on a B580
 // (G21: -0.6% at 8k, +1.5% at 32k) where the memory is better left to context.

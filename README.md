@@ -119,15 +119,18 @@ on a B580.
 
 96k context, MTP drafting + copy drafting. Q2: UD-Q2_K_XL, 8-bit K/V cache; Q4: UD-Q4_K_XL, 4-bit K/V cache (on a
 12 GB card ~86 of its 256 experts a layer fit the card's cache; the CPU computes the ones a token misses, from system
-RAM, so Q4 runs at ~85% of Q2's speed; larger cards keep more of them).
+RAM, so Q4 runs at ~90% of Q2's speed; larger cards keep more of them).
 
 | | Q2 | Q4 | llama.cpp, Q2 |
 |---|---|---|---|
-| Short answer (prose) | **92 tok/s** | 81 tok/s | 23 tok/s |
-| New code, short context (1,200 tokens) | **118 tok/s** | 101 tok/s | 23 tok/s |
-| Rewriting a file (1,600 tokens) | **164 tok/s** | 145 tok/s | 23 tok/s |
-| New code after 4k / 30k / 90k of source files | **98 / 92 / 83 tok/s** | 86 / 79 / 76 tok/s | 22 at 4k / 1.8 at 30k |
-| Prompt reading at 4k / 30k / 90k | **1,296 / 1,302 / 1,276 tok/s** | 1,056 / 1,064 / 1,057 tok/s | 307 at 4k / 38 at 30k |
+| Short answer (prose) | **92 tok/s** | 83 tok/s | 23 tok/s |
+| New code, short context (1,200 tokens) | **118 tok/s** | 110 tok/s | 23 tok/s |
+| Rewriting a file (1,600 tokens) | **164 tok/s** | 147 tok/s | 23 tok/s |
+| New code after 4k / 30k / 90k of source files | **98 / 92 / 83 tok/s** | 98 / 89 / 78 tok/s | 22 at 4k / 1.8 at 30k |
+| Prompt reading at 4k / 30k / 90k | 1,296 / 1,302 / 1,276 tok/s | **1,348 / 1,424 / 1,436 tok/s** | 307 at 4k / 38 at 30k |
+
+Q4 column measured 2026-12-05 (`bench/sbench.py`, then `bench/depth.py PORT 4000|30000|90000 SEED` for seeds 1
+and 2); the Q2 column 2026-12-05 with the earlier depth script.
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).

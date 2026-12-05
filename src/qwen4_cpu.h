@@ -42,6 +42,8 @@ private:
     std::atomic<int> next_{0}, done_{0};
     std::atomic<uint32_t> gen_{0};
     std::atomic<bool> stop_{false};
+    bool old_ = false;
+    int mix_ = 0;  // Q4_CPU_OLD: the one-row kernels (A/B)
     std::vector<float> act_, xd_, ad_, xfs_, afs_, xds_, ads_;
     std::vector<int8_t> xq_, aq_;
     std::vector<int16_t> xb_, ab_, xb32_, ab32_;
