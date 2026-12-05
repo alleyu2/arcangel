@@ -16,6 +16,12 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+Nothing yet since v1.2.1.
+
+## v1.2.1
+
+Released 2026-12-05.
+
 - **Qwen4-35B-A3B Q4 decode ~2x** (B580, UD-Q4_K_XL, 96k context, server): short 49 -> 81 tok/s, new code 52 -> 101,
   a file rewrite 68 -> 145, new code after 4k / 30k / 90k 45 / 43 / 39 -> 86 / 79 / 76. Q2 faster too: 83 / 107 /
   148 -> 92 / 118 / 164, after 4k / 30k / 90k 77 / 73 / 70 -> 98 / 92 / 83. Same accuracy (mean KL against llama.cpp
