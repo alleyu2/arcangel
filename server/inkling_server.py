@@ -1032,24 +1032,9 @@ class Server:
                 emit(kind, val)
         if parser.tool_calls and finish == "stop":
             finish = "tool_calls"
-        prompt_ms = round((t1 - t0) * 1000.0, 2)
-        predicted_ms = round((t2 - t1) * 1000.0, 2)
-        timing = {
-            "prompt_tokens": len(toks),
-            "prompt_processed": processed,
-            "prompt_s": round(t1 - t0, 3),
-            "completion_tokens": n_gen,
-            "gen_s": round(t2 - t1, 3),
-            "gen_tok_s": round(n_gen / max(t2 - t1, 1e-9), 2),
-            "prompt_n": processed,
-            "prompt_ms": prompt_ms,
-            "prompt_per_token_ms": round(prompt_ms / processed, 2) if processed > 0 else 0.0,
-            "prompt_per_second": round(processed / max(t1 - t0, 1e-9), 2) if processed > 0 else 0.0,
-            "predicted_n": n_gen,
-            "predicted_ms": predicted_ms,
-            "predicted_per_token_ms": round(predicted_ms / n_gen, 2) if n_gen > 0 else 0.0,
-            "predicted_per_second": round(n_gen / max(t2 - t1, 1e-9), 2) if n_gen > 0 else 0.0,
-        }
+        timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
+                  "completion_tokens": n_gen, "gen_s": round(t2 - t1, 3),
+                  "gen_tok_s": round(n_gen / max(t2 - t1, 1e-9), 2)}
         if spec_copy or spec_dspark or spec_dflash2 or spec_mtp:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
@@ -1166,7 +1151,22 @@ def make_handler(server):
                         t = res["timing"]
                         usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
                                  "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
-                        chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None, t)
+                        ctx_used = len(server.eng.tokens) or usage["total_tokens"]
+                        n_ctx = getattr(server.eng, "n_ctx", 0)
+                        proc = t["prompt_processed"]
+                        prefill_str = (
+                            f"{proc / max(t['prompt_s'], 1e-9):.1f} tok/s ({proc:,} new in {t['prompt_s']:.2f}s)"
+                            if proc > 0 else f"cached ({t['prompt_s']:.2f}s)"
+                        )
+                        sse_timings = {
+                            "Context": f"{ctx_used:,} / {n_ctx:,} ({100.0 * ctx_used / n_ctx:.1f}%)" if n_ctx > 0 else f"{ctx_used:,}",
+                            "Decode": f"{t['gen_tok_s']:.1f} tok/s ({t['completion_tokens']:,} tok in {t['gen_s']:.2f}s)",
+                            "Prefill": prefill_str,
+                        }
+                        if t.get("spec_drafted"):
+                            acc, drf = t.get("spec_accepted", 0), t["spec_drafted"]
+                            sse_timings["Draft kept"] = f"{100.0 * acc / drf:.1f}% ({acc}/{drf})"
+                        chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None, sse_timings)
                         send("[DONE]")
                         self.wfile.write(b"0\r\n\r\n")
                     except (BrokenPipeError, ConnectionResetError):
