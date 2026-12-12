@@ -14,6 +14,14 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **Qwen4 on two cards, two requests at once (EXPERIMENTAL):** `ARCANGEL_DEVICES=1,0` (`--devices`) runs one engine on
+  each listed card in one process, each with its own context (`ARCANGEL_CTX=262144,98304`), K/V cache and
+  conversations; a request goes to the card holding its conversation. The engines share one pinned host copy of the
+  experts and one mapping of the n-gram table (C API `ink_open_shared`) where two servers would each pin their own.
+  Qwen4 UD-Q2_K_XL on a Pro B50 + B580: 13.6 GiB of host RAM instead of 26.6 GiB for two servers, same speed.
+
 ## v1.3.0
 
 Released 2026-12-20.
