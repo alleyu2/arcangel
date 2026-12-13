@@ -2202,6 +2202,51 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, cons
             w.arb2 = k.aux2_row_bytes;
             return w;
         }
+        if (allow_repack && !host && repack && t.ne[1] > 1 && t.type == q::BF16 && t.ne[0] % 32 == 0) {
+            const size_t n_blocks = (size_t) t.n_bytes / 64;
+            std::vector<uint8_t> q8(n_blocks * 34);
+            const uint16_t * src = (const uint16_t *) t.data;
+            for (size_t bi = 0; bi < n_blocks; ++bi) {
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = sycl::bit_cast<float>((uint32_t) src[bi * 32 + j] << 16);
+                    vals[j] = v;
+                    amax = std::max(amax, std::fabs(v));
+                }
+                const float d = amax / 127.0f;
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                const float df = (float) sycl::bit_cast<sycl::half>(dh);
+                const float id = df > 0.0f ? 1.0f / df : 0.0f;
+                uint8_t * dst_b = q8.data() + bi * 34;
+                std::memcpy(dst_b, &dh, 2);
+                int8_t * qs = (int8_t *) (dst_b + 2);
+                for (int j = 0; j < 32; ++j) {
+                    int qi = (int) std::lrintf(vals[j] * id);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    qs[j] = (int8_t) qi;
+                }
+            }
+            GgufTensor tq = t;
+            tq.type = q::Q8_0;
+            tq.data = q8.data();
+            tq.n_bytes = q8.size();
+            uint64_t tot = 0;
+            const W k = load_weight(q_, &tq, t.name, tot, allocs_, true);
+            f.release(t.data, t.n_bytes);
+            device_bytes += tot;
+            w.type = q::Q8_0;
+            w.ktype = k.ktype;
+            for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
+            w.p = k.p;
+            w.row_bytes = k.row_bytes;
+            w.aux = k.aux;
+            w.arb = k.aux_row_bytes;
+            w.aux2 = k.aux2;
+            w.arb2 = k.aux2_row_bytes;
+            return w;
+        }
         w.type = w.ktype = t.type;
         if (!host && t.type == q::BF16 && t.ne[1] > 1 && getenv("Q4_BF16_TO_F16")) {
             // BF16 matrices as F16 (the GEMM library and the f16 kernels take them directly) when the values fit
@@ -2290,8 +2335,8 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, cons
             L.wo = dev(b + "attn_output.weight");
             L.q_norm = dev(b + "attn_q_norm.weight");
             L.k_norm = dev(b + "attn_k_norm.weight");
-            L.idx_q = dev(b + "indexer.q_proj.weight");
-            L.idx_k = dev(b + "indexer.k_proj.weight");
+            L.idx_q = dev(b + "indexer.q_proj.weight", false);
+            L.idx_k = dev(b + "indexer.k_proj.weight", false);
             L.idx_q_norm = dev(b + "indexer.q_norm.weight");
             L.idx_k_norm = dev(b + "indexer.k_norm.weight");
         }
@@ -9056,10 +9101,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 else fple_rows(pos0, T);
             }
             q_.memcpy(f_emb_, f_emb_host_, (size_t) T * D * sizeof(float));
-            static const bool plemrg = !getenv("Q4_NO_PLE_MERGE") &&
-                                       ((L.ple_key.ktype == L.ple_value.ktype && is_q8(L.ple_key.ktype)) ||
-                                        (L.ple_key.ktype != L.ple_value.ktype && !is_q8(L.ple_key.ktype) && !is_q8(L.ple_value.ktype)));
-            if (!plemrg && (is_q8(L.ple_key.ktype) || is_q8(L.ple_value.ktype))) {
+            static const bool plemrg = !getenv("Q4_NO_PLE_MERGE") && L.ple_key.ktype == L.ple_value.ktype;
+            if (is_q8(L.ple_key.ktype) || is_q8(L.ple_value.ktype)) {
                 quant_x(q_, f_emb_, T * D, Q8{f_eq_, f_eqd_, f_eqs_});  // the int8 copies of f_emb_ (f_eqd_/f_eqs_ are this step's scratch)
             }
             if (add_out) {  // combine the previous block first (the n-gram gate reads the residual)
