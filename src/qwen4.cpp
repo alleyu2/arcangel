@@ -412,19 +412,17 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
         for (int k = 0; k < 8; ++k) o.w[k] = (int32_t) q::rd32(b + 2 + 4 * k);
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) b);
     } else if constexpr (T == q::Q5_1) {
-        // raw 24-byte blocks: f16 d, f16 m, qh[4], qs[16] (quant.h's Q5_1 layout, decoded as in quant.h)
+        // raw 24-byte blocks: f16 d, f16 m, qh[4], qs[16] (value = d * q + m; BlkW subtracts mn, so mn = -m)
         const uint8_t * b = rr.p + (size_t) ib * 24;
         const float d = h2f_bits(*(const uint16_t *) b), m = h2f_bits(*(const uint16_t *) (b + 2));
         const uint32_t qh = q::rd32(b + 4);
-        const uint8_t * qs = b + 8;
-        o.mn = 0.0f;
-        for (int j = 0; j < 16; ++j) {
-            const int xh0 = (int) (((qh >> j) & 1u) ? 16 : 0), xh1 = (int) (((qh >> (16 + j)) & 1u) ? 16 : 0);
-            o.w[j] = (int32_t) ((int) (qs[j] & 0x0F) | xh0);
-            o.w[4 + j] = (int32_t) ((int) (qs[j] >> 4) | xh1);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qs4 = q::rd32(b + 8 + 4 * k);
+            o.w[k] = (int32_t) ((qs4 & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
+            o.w[4 + k] = (int32_t) (((qs4 >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
         }
-        o.s0 = d;
-        o.s1 = m;
+        o.s0 = o.s1 = d;
+        o.mn = -m;
     } else if constexpr (T == q::Q4_KR) {
         const int b = ib / 8, j = ib % 8, g = j / 2, sh = (j & 1) ? 4 : 0;
         const uint32_t * wp = (const uint32_t *) (rr.p + b * 128 + g * 32);
