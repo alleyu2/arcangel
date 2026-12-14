@@ -16,6 +16,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
+  block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block
+  (the prompt snapshot, at the prompt's end) did not keep them: after a reply longer than the ring, restoring the
+  snapshot and continuing pooled that block from other tokens' keys, a slightly wrong key in the indexer's selection
+  past 2k tokens. Snapshots now keep those up to 3 rows per attention layer.
 - **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
   server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
   (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
