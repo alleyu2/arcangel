@@ -14,6 +14,13 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
+
 ## v1.3.0
 
 Released 2026-12-20.
