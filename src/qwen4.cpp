@@ -2986,6 +2986,13 @@ void Engine::refresh_cache(bool trunk) {
 }
 
 Engine::~Engine() {
+    {
+        std::lock_guard<std::mutex> lk(ple_mtx_);
+        ple_stop_ = true;
+        ple_pos_ = -1;
+    }
+    ple_cv_.notify_all();
+    if (ple_th_.joinable()) ple_th_.join();  // stop the PLE worker before its buffers go away
     q_.wait();
     if (cq_) cq_->wait();
     if (cq2_) cq2_->wait();
@@ -8655,13 +8662,50 @@ void Engine::fill_layer(int il, int T) {
     k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
+// the persistent PLE worker: one thread for the engine's lifetime instead of an OS thread per token. fbody hands a
+// pass over with ple_start(), the device pass runs, and the pass waits with ple_wait() at the PLE layer.
+void Engine::ple_loop() {
+    for (;;) {
+        int pos0, T;
+        {
+            std::unique_lock<std::mutex> lk(ple_mtx_);
+            ple_cv_.wait(lk, [&] { return ple_stop_ || ple_pos_ >= 0; });
+            if (ple_stop_) return;
+            pos0 = ple_pos_;
+            T = ple_T_;
+            ple_pos_ = -1;
+        }
+        fple_rows(pos0, T);
+        {
+            std::lock_guard<std::mutex> lk(ple_mtx_);
+            if (ple_pos_ < 0) ple_ready_ = true;  // a newer pass may have replaced this job while it ran
+        }
+        ple_cv_.notify_one();
+    }
+}
+
+void Engine::ple_start(int pos0, int T) {
+    if (!ple_th_.joinable()) ple_th_ = std::thread([this] { ple_loop(); });
+    {
+        std::lock_guard<std::mutex> lk(ple_mtx_);
+        ple_pos_ = pos0;
+        ple_T_ = T;
+        ple_ready_ = false;
+    }
+    ple_cv_.notify_one();
+}
+
+void Engine::ple_wait() {
+    std::unique_lock<std::mutex> lk(ple_mtx_);
+    ple_cv_.wait(lk, [&] { return ple_ready_; });
+}
+
 // the n-gram rows of the pass (host, from the mapped table: page faults when not resident) into f_emb_host_
 void Engine::fple_rows(int pos0, int T) {
     static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
     const auto p0 = std::chrono::steady_clock::now();
-    std::vector<float> rows;
-    ple_rows(pos0, T, rows);
-    std::memcpy(f_emb_host_, rows.data(), rows.size() * sizeof(float));
+    ple_rows(pos0, T, ple_buf_);  // ple_buf_ is reused between passes: no allocation per token
+    std::memcpy(f_emb_host_, ple_buf_.data(), ple_buf_.size() * sizeof(float));
     if (hp) {
         static double acc = 0;
         static int n = 0;
@@ -9025,9 +9069,12 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
 
 void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
-    std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    bool ple_run = false;
+    if (!rec && ple_async && cpu_) {
+        ple_start(pos0, T);  // the persistent PLE worker, not an OS thread per token
+        ple_run = true;
+    }
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head
@@ -9094,8 +9141,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     for (int il = 0; il < h.n_layer; ++il) {
         const Layer & L = m_.layers[il];
         if (il == h.ple_layer && !sk_ple) {
-            if (!rec) {  // started on a helper thread with the pass (the host is busy with layer 0's CPU experts by now)
-                if (ple_fut.valid()) ple_fut.get();
+            if (!rec) {  // started on the PLE worker with the pass (the host is busy with layer 0's CPU experts by now)
+                if (ple_run) ple_wait();
                 else fple_rows(pos0, T);
             }
             q_.memcpy(f_emb_, f_emb_host_, (size_t) T * D * sizeof(float));
