@@ -26,7 +26,7 @@ Audit (M2, read-only): `rows2_q6ke` does NOT exist on fork main; targets are `ro
 - Enable when: all three tensors host-resident (they are, by construction) && !getenv("Q4_NO_HOST_INTERLEAVE"). Baseline A/B in spec uses Q4_NO_DROP_GGUF=1 Q4_NO_HOST_INTERLEAVE=1.
 
 ## Remaining work
-1. Read-only audit of row_q45/row_q6 (verbatim excerpts, scalar-vs-AVX2 verdict).
+1. ~~Audit~~ DONE → AUDIT.md (committed): row_q45/row_q6 already end-to-end AVX2, no scalar fallback; `rows2_q6ke` absent; M2 Q6_KE work would be a new kernel. Observation: `nt<=4` invariant (`tl[64][4]`, run():323) — `Q4_CPU_CHUNK` does not touch it.
 2. Handover: base+hashes, preserved patches (5 fork commits), git log/diff --stat per commit, Zsh checklist (backup/rollback, Q4_FTEST + greedy parity Q4_DEFER=1/0, vmstat, Q4_CPU_CHUNK 1/2/4 sweeps w/ drop_caches+compact_memory), build instructions (bmg_g21 AOT) for user.
 
 ## Handover checklist (from spec)
