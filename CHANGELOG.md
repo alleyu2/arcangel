@@ -16,6 +16,11 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Tensor parallel: fixed a hang.** A card waiting for the other card's half of an exchange could go to sleep just
+  after that half arrived and then wait for the next one, which after an operation's last exchange never comes: the
+  request stalled for good with both cards idle and nothing in the log. It struck within a few to ~30 requests on a
+  B580 + Arc Pro B50 pair (cards of different speed wait on each other more often). Qwen4's two-card mode shares the
+  code.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
