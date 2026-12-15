@@ -675,8 +675,169 @@ __attribute__((target("avx2,fma"))) void mdot_q5_kr_avx2(const W & w, size_t row
     }
 }
 
+// ---- the 2-bit and 1-bit formats of UD-Q2_K_XL's experts (Q2_0R, IQ2_SR, IQ2_XXSR, IQ2_XSR, IQ1_SR): each 32-value
+// chunk c of a row decoded to int8 values and a scale for its first and second 16 values (sa, sb), then the int8 dot
+// products above. Ported from the GPU decoders (kernels.h, lane_dot); the values are small integers in every format
+// (IQ2 grids: 8, 25, 43; Q2_0: -1..2; IQ1_S: 8 x grid +- 1, the +-1/8 delta folded in with the scale / 8).
+using DecFn = void (*)(const W &, size_t, int, int8_t *, float &, float &);
+
+inline uint32_t word_at(const uint8_t * p, int i) {
+    uint32_t v;
+    std::memcpy(&v, p + 4 * i, 4);
+    return v;
+}
+
+void dec_q2_0(const W & w, size_t row, int c, int8_t * o, float & sa, float & sb) {
+    const uint8_t * v = w.p + row * w.row_bytes + 16 * (c / 2);  // a 64-value block: 4 words of 16 x 2 bits
+    const int h = c % 2;
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t wd = word_at(v, 2 * h + k);
+        for (int j = 0; j < 16; ++j) o[16 * k + j] = (int8_t) ((int) ((wd >> (2 * j)) & 3) - 1);
+    }
+    sa = sb = q::f16(w.aux + row * w.aux_row_bytes + 2 * (c / 2));
+}
+
+inline void grid8(int8_t * o, uint64_t grid, uint32_t signs) {
+    for (int j = 0; j < 8; ++j) {
+        const int8_t b = (int8_t) q::byte_of(grid, j);
+        o[j] = signs & (1u << j) ? (int8_t) -b : b;
+    }
+}
+
+void dec_iq2_s(const W & w, size_t row, int c, int8_t * o, float & sa, float & sb) {
+    const uint8_t * v = w.p + row * w.row_bytes + 16 * (c / 2);
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    const int h = c % 2;
+    const uint32_t idx = word_at(v, 2 * h), sg = word_at(v, 2 * h + 1), qh = a[2 * c], sc = a[2 * c + 1];
+    for (int l = 0; l < 4; ++l)
+        grid8(o + 8 * l, tables::iq2s_grid[((idx >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300)], (sg >> (8 * l)) & 0xFF);
+    const float d = q::f16(w.aux2 + row * w.aux2_row_bytes + (c / 8) * 2);
+    sa = d * (0.5f + (float) (sc & 0xf)) * 0.25f;
+    sb = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+}
+
+void dec_iq2_xxs(const W & w, size_t row, int c, int8_t * o, float & sa, float & sb) {
+    const uint8_t * v = w.p + row * w.row_bytes + 16 * (c / 2);
+    const int h = c % 2;
+    const uint32_t a0 = word_at(v, 2 * h), a1 = word_at(v, 2 * h + 1);
+    for (int l = 0; l < 4; ++l) grid8(o + 8 * l, tables::iq2xxs_grid[(a0 >> (8 * l)) & 0xFF], q::ksign8((a1 >> (7 * l)) & 127));
+    sa = sb = q::f16(w.aux + row * w.aux_row_bytes + (c / 8) * 2) * (0.5f + (float) (a1 >> 28)) * 0.25f;
+}
+
+void dec_iq2_xs(const W & w, size_t row, int c, int8_t * o, float & sa, float & sb) {
+    const uint8_t * v = w.p + row * w.row_bytes + 16 * (c / 2);
+    const int h = c % 2;
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t u = (word_at(v, 2 * h + l / 2) >> (16 * (l % 2))) & 0xFFFF;
+        grid8(o + 8 * l, tables::iq2xs_grid[u & 511], q::ksign8(u >> 9));
+    }
+    const uint32_t sc = w.aux[row * w.aux_row_bytes + c];
+    const float d = q::f16(w.aux2 + row * w.aux2_row_bytes + (c / 8) * 2);
+    sa = d * (0.5f + (float) (sc & 0xf)) * 0.25f;
+    sb = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+}
+
+void dec_iq1_s(const W & w, size_t row, int c, int8_t * o, float & sa, float & sb) {
+    const uint8_t * v = w.p + row * w.row_bytes + 16 * (c / 4);  // 128 values: one word of 4 grid bytes per chunk
+    const uint32_t wd = word_at(v, c % 4), qh = q::rd16(w.aux + row * w.aux_row_bytes + 2 * c);
+    const int8_t dl = qh & 0x8000 ? -1 : 1;  // the delta, +-1/8 of a grid step: x 8 below
+    for (int l = 0; l < 4; ++l) {
+        const uint64_t grid = tables::iq1s_grid[((wd >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8)];
+        for (int j = 0; j < 8; ++j) o[8 * l + j] = (int8_t) (8 * (int8_t) q::byte_of(grid, j) + dl);
+    }
+    sa = sb = q::f16(w.aux2 + row * w.aux2_row_bytes + (c / 8) * 2) * (float) (2 * ((qh >> 12) & 7) + 1) * 0.125f;
+}
+
+template <DecFn F> float dot_dec_scalar(const W & w, size_t row, int cols, const int8_t * xq, const float * xd) {
+    alignas(32) int8_t v[32];
+    float acc = 0.0f;
+    for (int c = 0; c < cols / 32; ++c) {
+        float sa, sb;
+        F(w, row, c, v, sa, sb);
+        int32_t ia = 0, ib = 0;
+        for (int j = 0; j < 16; ++j) ia += v[j] * xq[32 * c + j], ib += v[16 + j] * xq[32 * c + 16 + j];
+        acc += ((float) ia * sa + (float) ib * sb) * xd[c];
+    }
+    return acc;
+}
+
+template <DecFn F>
+__attribute__((target("avx2,fma"))) float dot_dec_avx2(const W & w, size_t row, int cols, const int8_t * xq, const float * xd) {
+    alignas(32) int8_t v[32];
+    __m256 acc = _mm256_setzero_ps();
+    for (int c = 0; c < cols / 32; ++c) {
+        float sa, sb;
+        F(w, row, c, v, sa, sb);
+        const __m256i wv = _mm256_load_si256((const __m256i *) v);
+        const __m256i xv = _mm256_loadu_si256((const __m256i *) (xq + 32 * c));
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot32(wv, xv)), _mm256_set_m128(_mm_set1_ps(sb * xd[c]), _mm_set1_ps(sa * xd[c])), acc);
+    }
+    return hsum(acc);
+}
+
+template <DecFn F> void mdot_dec_scalar(const W & w, size_t row, int cols, int m, const int8_t * const * xs, const float * const * xds, float * out) {
+    for (int j = 0; j < m; ++j) out[j] = dot_dec_scalar<F>(w, row, cols, xs[j], xds[j]);
+}
+
+// one decode of the row's chunk, against M token vectors (signed int8, as mdot_q8_m)
+template <DecFn F, int M>
+__attribute__((target("avx2,fma"))) inline void mdot_dec_m(const W & w, size_t row, int cols, const int8_t * const * xs,
+                                                          const float * const * xds, float * out) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    alignas(32) int8_t v[32];
+    __m256 acc[M];
+    for (int j = 0; j < M; ++j) acc[j] = _mm256_setzero_ps();
+    for (int c = 0; c < cols / 32; ++c) {
+        float sa, sb;
+        F(w, row, c, v, sa, sb);
+        const __m256i wv = _mm256_load_si256((const __m256i *) v);
+        const __m256i ws = _mm256_sign_epi8(wv, wv);
+        const __m256 sc = _mm256_set_m128(_mm_set1_ps(sb), _mm_set1_ps(sa));
+#pragma GCC unroll 8
+        for (int j = 0; j < M; ++j) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * c));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), ones);
+            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(sc, _mm256_broadcast_ss(xds[j] + c)), acc[j]);
+        }
+    }
+    for (int j = 0; j < M; ++j) out[j] = hsum(acc[j]);
+}
+
+template <DecFn F>
+__attribute__((target("avx2,fma"))) void mdot_dec_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
+                                                       const float * const * xds, float * out) {
+    switch (m) {
+        case 1: return mdot_dec_m<F, 1>(w, row, cols, xs, xds, out);
+        case 2: return mdot_dec_m<F, 2>(w, row, cols, xs, xds, out);
+        case 3: return mdot_dec_m<F, 3>(w, row, cols, xs, xds, out);
+        case 4: return mdot_dec_m<F, 4>(w, row, cols, xs, xds, out);
+        case 5: return mdot_dec_m<F, 5>(w, row, cols, xs, xds, out);
+        case 6: return mdot_dec_m<F, 6>(w, row, cols, xs, xds, out);
+        case 7: return mdot_dec_m<F, 7>(w, row, cols, xs, xds, out);
+        default: return mdot_dec_m<F, 8>(w, row, cols, xs, xds, out);
+    }
+}
+
+DecFn dec_of(uint32_t ktype) {
+    switch (ktype) {
+        case q::Q2_0R: return dec_q2_0;
+        case q::IQ2_SR: return dec_iq2_s;
+        case q::IQ2_XXSR: return dec_iq2_xxs;
+        case q::IQ2_XSR: return dec_iq2_xs;
+        case q::IQ1_SR: return dec_iq1_s;
+        default: return nullptr;
+    }
+}
+
 using MDotFn = void (*)(const W &, size_t, int, int, const int8_t * const *, const float * const *, float *);
 MDotFn mpick(uint32_t ktype, bool avx2) {
+    switch (ktype) {
+#define INK_DEC(T, F) case T: return avx2 ? mdot_dec_avx2<F> : mdot_dec_scalar<F>;
+        INK_DEC(q::Q2_0R, dec_q2_0) INK_DEC(q::IQ2_SR, dec_iq2_s) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs) INK_DEC(q::IQ2_XSR, dec_iq2_xs)
+        INK_DEC(q::IQ1_SR, dec_iq1_s)
+#undef INK_DEC
+        default: break;
+    }
     if (ktype == q::NVFP4R) return avx2 ? mdot_nvfp4_avx2 : mdot_nvfp4_scalar;
     if (ktype == q::Q8_0R) return avx2 ? mdot_q8_avx2 : mdot_q8_scalar;
     if (ktype == q::Q4_KR) return avx2 ? mdot_q4_kr_avx2 : mdot_q4_kr_scalar;
@@ -688,6 +849,13 @@ MDotFn mpick(uint32_t ktype, bool avx2) {
 
 using DotFn = float (*)(const W &, size_t, int, const int8_t *, const float *);
 DotFn pick(uint32_t ktype, bool avx2) {
+    switch (ktype) {
+#define INK_DEC(T, F) case T: return avx2 ? dot_dec_avx2<F> : dot_dec_scalar<F>;
+        INK_DEC(q::Q2_0R, dec_q2_0) INK_DEC(q::IQ2_SR, dec_iq2_s) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs) INK_DEC(q::IQ2_XSR, dec_iq2_xs)
+        INK_DEC(q::IQ1_SR, dec_iq1_s)
+#undef INK_DEC
+        default: break;
+    }
     if (ktype == q::NVFP4R) return avx2 ? dot_nvfp4_avx2 : dot_nvfp4_scalar;
     if (ktype == q::Q8_0R) return avx2 ? dot_q8_avx2 : dot_q8_scalar;
     if (ktype == q::Q4_KR) return avx2 ? dot_q4_kr_avx2 : dot_q4_kr_scalar;
@@ -702,7 +870,8 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 }  // namespace
 
 bool CpuExperts::supports(uint32_t ktype) {
-    return ktype == q::NVFP4R || ktype == q::Q8_0R || ktype == q::Q4_KR || ktype == q::Q5_0R || ktype == q::Q5_KR || ktype == q::Q5_K;
+    return ktype == q::NVFP4R || ktype == q::Q8_0R || ktype == q::Q4_KR || ktype == q::Q5_0R || ktype == q::Q5_KR || ktype == q::Q5_K ||
+           dec_of(ktype);
 }
 
 CpuExperts::CpuExperts(int threads) {
