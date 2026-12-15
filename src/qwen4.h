@@ -7,11 +7,14 @@
 #include <sycl/sycl.hpp>
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ink::qwen4 {
@@ -196,6 +199,17 @@ private:
     // into f_logits_ and their argmax into f_am_host_ (host)
     void fforward(int T, int pos0, bool copy_logits);
     void fple_rows(int pos0, int T);
+    // persistent PLE worker: fbody hands a pass's n-gram rows over (no OS thread per token); the worker decodes them
+    // into ple_buf_ (reused between passes) and f_emb_host_, the pass waits with ple_wait() when it needs them
+    void ple_loop();
+    void ple_start(int pos0, int T);
+    void ple_wait();
+    std::thread ple_th_;
+    std::mutex ple_mtx_;
+    std::condition_variable ple_cv_;
+    int ple_pos_ = -1, ple_T_ = 0;  // the handed pass (-1: idle)
+    bool ple_stop_ = false, ple_ready_ = false;
+    std::vector<float> ple_buf_;
     bool verify_logits_ = true;  // verify(): copy every token's logits (verify_argmax: only the argmax)
     struct FGraph;  // a recorded fused pass: segments split at the QSA layers' host-driven indexer steps
     void fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec);
