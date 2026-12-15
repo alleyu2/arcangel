@@ -106,8 +106,9 @@ desktop), the same settings, machine and nightly as the B50 above:
 | New code after 4k / 30k / 90k | 60-72 / 57 / 45-47 | **79-84 / 75-86 / 60-72** |
 | Prompt reading 4k / 30k / 90k | 1,140 / 1,143 / 907 | **1,370 / 1,385 / 1,203** |
 
-On this pair the server could stall after a few dozen requests (a lost wakeup between the two cards; the fix is
-pending). UD-Q4_K_XL does not fit half and half here (the B580's half needs more than the ~9.3 GiB the desktop leaves).
+On this pair the server could stall after a few dozen requests (a lost wakeup between the two cards, fixed by
+[#31](https://github.com/itstxl/arcangel/pull/31)). UD-Q4_K_XL does not fit half and half here (the B580's half needs
+more than the ~9.3 GiB the desktop leaves).
 
 ## Arc Pro B60 (24 GB)
 
