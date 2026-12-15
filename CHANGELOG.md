@@ -16,6 +16,16 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Inkling expert offloading with UD-Q2_K_XL: the CPU computes the offloaded experts.** The CPU kernels read none of
+  UD-Q2_K_XL's expert formats, so every offloaded layer was read by the GPU over PCIe on every token, without the
+  hot-expert cache. They now read Q2_0, IQ2_S, IQ2_XXS, IQ2_XS and IQ1_S too: on a B580 with `INK_OFFLOAD=once`, 40-44
+  tok/s on new code (19-20 with layers 0-7 over PCIe), 58 on a file rewrite (31), prompts at 1,550 tok/s (460).
+  Offloaded layers the CPU still cannot compute are named in the log. `test-cpu-experts` checks the CPU's output
+  against the weights decoded from the file. Note: UD-Q2_K_XL can fail `bench/longctx.py multi` (60k tokens), with
+  or without offloading and on either card: at greedy decoding its reasoning can turn to reciting the filler and
+  never answer. Which runs fall into it is decided by near ties (top-two gaps under 0.1 logits) and small run-to-run
+  differences; it is the model's behaviour, not a wrong result (replaying a failing run's tokens through plain
+  decoding differs only at near ties, and a B50 without offload recites the same way once on that path).
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
