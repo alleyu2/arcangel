@@ -1,9 +1,9 @@
 # Milestone 1 progress — SAVE POINT (2026-12-15)
 
 Branch: `b580-host-offload-opt` off fork `main` @ `9bf12407` (alleyu2/arcangel).
-Working tree: CLEAN. Done: Commit 1 (`95149f4`), Commit 2 (`0826b51`).
+Working tree: CLEAN. Done: Commit 1 (`95149f4`), Commit 2 (`0826b51`), Commit 4 (`e53e585`).
 Commit 3: N/A (verified — no `memset(cy_host` anywhere; `cpu_host` add is inside `if (nc > 0)`, qwen4.cpp:7726-7733). Verdict goes in handover only, no code change.
-Commit 4: IN PROGRESS — investigation done below, NO code edits yet.
+Commit 4: DONE — `Q4_NO_DROP_GGUF` guard in `GgufFile::release()` (eviction itself pre-existed in the fork, Linux-only; PLE table deliberately NOT released — random in-place decode reads) + per-expert `[gate|up|down]` host slab built in `Model::Model`, `Engine::slab_`, 11 consumer sites made slab-aware (single-memcpy staging paths, `es.total` strides for pointer paths, `CpuMoe::Layer` strides). `Q4_NO_HOST_INTERLEAVE=1` = exact old layout. A/B baseline: `Q4_NO_DROP_GGUF=1 Q4_NO_HOST_INTERLEAVE=1`.
 Build: BLOCKED on this host (no compiler/cmake, sudo needs pw) — hand to user.
 Audit (M2, read-only): `rows2_q6ke` does NOT exist on fork main; targets are `row_q45` @qwen4_cpu.cpp:101, `row_q6` @:144, dispatch `row_dot` @:213-216. Not yet read in full.
 
@@ -26,9 +26,8 @@ Audit (M2, read-only): `rows2_q6ke` does NOT exist on fork main; targets are `ro
 - Enable when: all three tensors host-resident (they are, by construction) && !getenv("Q4_NO_HOST_INTERLEAVE"). Baseline A/B in spec uses Q4_NO_DROP_GGUF=1 Q4_NO_HOST_INTERLEAVE=1.
 
 ## Remaining work
-1. Commit 4 code (parts A + B above) + commit.
-2. Read-only audit of row_q45/row_q6 (verbatim excerpts, scalar-vs-AVX2 verdict).
-3. Handover: base+hashes, preserved patches (5 fork commits), git log/diff --stat per commit, Zsh checklist (backup/rollback, Q4_FTEST + greedy parity Q4_DEFER=1/0, vmstat, Q4_CPU_CHUNK 1/2/4 sweeps w/ drop_caches+compact_memory), build instructions (bmg_g21 AOT) for user.
+1. Read-only audit of row_q45/row_q6 (verbatim excerpts, scalar-vs-AVX2 verdict).
+2. Handover: base+hashes, preserved patches (5 fork commits), git log/diff --stat per commit, Zsh checklist (backup/rollback, Q4_FTEST + greedy parity Q4_DEFER=1/0, vmstat, Q4_CPU_CHUNK 1/2/4 sweeps w/ drop_caches+compact_memory), build instructions (bmg_g21 AOT) for user.
 
 ## Handover checklist (from spec)
 Base: main @ 9bf12407. Preserved fork patches: Q8_0 stride fix, SSE timing, BF16->Q8_0R repack + PLE quant_x fix, Q5_1 BlkW hi16x4 packing (+ cards-qwen4.tsv).
