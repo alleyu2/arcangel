@@ -1829,6 +1829,39 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         }
         (void) opt;
     }
+    // M1 commit 4: one contiguous host slab per layer, [gate | up | down] per expert (the layout a VRAM slot uses),
+    // so an admitted expert streams to VRAM with one host->VRAM copy instead of three. The per-tensor originals are
+    // freed right after the copy; the slab is owned by allocs_ (freed by ~Model). The experts are always loaded
+    // host-resident above, so Q4_NO_HOST_INTERLEAVE is the only switch. Bit-exact: same bytes in the same slot
+    // layout, only the host-side arrangement (and the copy count) changes.
+    host_slab = getenv("Q4_NO_HOST_INTERLEAVE") == nullptr;
+    if (host_slab) {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            Layer & L = layers[il];
+            const size_t g = (size_t) L.gate_exps.ne[1] * L.gate_exps.row_bytes;
+            const size_t u = (size_t) L.up_exps.ne[1] * L.up_exps.row_bytes;
+            const size_t d = (size_t) L.down_exps.ne[1] * L.down_exps.row_bytes;
+            const size_t total = (g + u + d + 255) / 256 * 256;  // 256-byte-aligned slot stride, as in Engine
+            uint8_t * slab = sycl::malloc_host<uint8_t>((size_t) hp.n_expert * total, q_);
+            if (!slab) throw std::runtime_error("qwen4: host expert slab allocation failed");
+            allocs_.push_back(slab);
+            for (size_t e = 0; e < (size_t) hp.n_expert; ++e) {
+                uint8_t * dst = slab + e * total;
+                std::memcpy(dst, L.gate_exps.p + e * g, g);
+                std::memcpy(dst + g, L.up_exps.p + e * u, u);
+                std::memcpy(dst + g + u, L.down_exps.p + e * d, d);
+            }
+            void * olds[3] = {L.gate_exps.p, L.up_exps.p, L.down_exps.p};
+            L.gate_exps.p = slab;
+            L.up_exps.p = slab + g;
+            L.down_exps.p = slab + g + u;
+            for (void * old : olds) {  // the originals are tracked in allocs_: drop the entries, free the buffers
+                auto it = std::find(allocs_.begin(), allocs_.end(), old);
+                if (it != allocs_.end()) allocs_.erase(it);
+                sycl::free(old, q_);
+            }
+        }
+    }
     const GgufTensor & pt = need(*f1_, "per_layer_token_embd.weight");
     ple_table = pt.data;
     ple_type = pt.type;
@@ -1852,6 +1885,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
     const Hp & h = m.hp;
+    slab_ = m.host_slab;  // Model built the per-expert [gate|up|down] slab: all three section strides are es.total
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: 2048 (~25% faster prompts than 1024) when the hot-expert cache still gets >= 64 slots with its
         // larger scratch (~385 KB a chunk token), else 1024, else 512. Estimated from the free VRAM before the engine's
@@ -2071,9 +2105,13 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             const auto t0 = std::chrono::steady_clock::now();
             for (int n = 0; n < bstage_n_; ++n) {
                 uint8_t * st = bstage_ + (size_t) n * max_expert_;
-                cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.g, es.g);
-                cq.memcpy(st + es.g, L0.up_exps.p + (size_t) n * es.u, es.u);
-                cq.memcpy(st + es.g + es.u, L0.down_exps.p + (size_t) n * es.d, es.d);
+                if (slab_) {  // one contiguous host copy per expert
+                    cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.total, es.g + es.u + es.d);
+                } else {
+                    cq.memcpy(st, L0.gate_exps.p + (size_t) n * es.g, es.g);
+                    cq.memcpy(st + es.g, L0.up_exps.p + (size_t) n * es.u, es.u);
+                    cq.memcpy(st + es.g + es.u, L0.down_exps.p + (size_t) n * es.d, es.d);
+                }
             }
             cq.wait();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2152,10 +2190,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         for (int il = 0; il < nL; ++il) {
             const Layer & L = m.layers[il];
             const ExpertSizes & es = esz_[il];
+            const size_t sg = slab_ ? es.total : es.g, su = slab_ ? es.total : es.u, sd = slab_ ? es.total : es.d;
             for (int e = 0; e < h.n_expert; ++e) {
-                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
-                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
-                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
+                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * sg;
+                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * su;
+                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * sd;
             }
         }
         q_.memcpy(hptr_dev_, hp.data(), hp.size() * sizeof(void *));
@@ -2251,9 +2290,13 @@ void Engine::load_slot(int il, int sl, int e) {
     const Layer & L = m_.layers[il];
     const ExpertSizes & es = esz_[il];
     uint8_t * dst = slot_ptr(il, sl);
-    q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.g, es.g);
-    q_.memcpy(dst + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-    q_.memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+    if (slab_) {  // [gate|up|down] contiguous in the slab: one copy, same bytes and slot layout
+        q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+    } else {
+        q_.memcpy(dst, L.gate_exps.p + (size_t) e * es.g, es.g);
+        q_.memcpy(dst + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+        q_.memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+    }
     if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
     slot_e_[il][sl] = e;
     cmap_[il][e] = sl;
@@ -2308,12 +2351,13 @@ void Engine::check_cache() {
             const int e = slot_e_[il][sl];
             if (e < 0) continue;
             q_.memcpy(v.data(), slot_ptr(il, sl), v.size()).wait();
-            const bool ok = !std::memcmp(v.data(), L.gate_exps.p + (size_t) e * es.g, es.g) &&
-                            !std::memcmp(v.data() + es.g, L.up_exps.p + (size_t) e * es.u, es.u) &&
-                            !std::memcmp(v.data() + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            const size_t sg = slab_ ? es.total : es.g, su = slab_ ? es.total : es.u, sd = slab_ ? es.total : es.d;
+            const bool ok = !std::memcmp(v.data(), L.gate_exps.p + (size_t) e * sg, es.g) &&
+                            !std::memcmp(v.data() + es.g, L.up_exps.p + (size_t) e * su, es.u) &&
+                            !std::memcmp(v.data() + es.g + es.u, L.down_exps.p + (size_t) e * sd, es.d);
             if (!ok && bad < 10) {
                 size_t first = 0;
-                const uint8_t * hp[3] = {L.gate_exps.p + (size_t) e * es.g, L.up_exps.p + (size_t) e * es.u, L.down_exps.p + (size_t) e * es.d};
+                const uint8_t * hp[3] = {L.gate_exps.p + (size_t) e * sg, L.up_exps.p + (size_t) e * su, L.down_exps.p + (size_t) e * sd};
                 for (size_t i = 0; i < v.size(); ++i) {
                     const uint8_t hv = i < es.g ? hp[0][i] : i < es.g + es.u ? hp[1][i - es.g] : hp[2][i - es.g - es.u];
                     if (hv != v[i]) {
@@ -2913,9 +2957,13 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
             idx[e] = -1;
             if (cmap_[l][e] >= 0 || n >= bstage_n_) continue;
             uint8_t * st = bstage_ + ((size_t) (l % 2) * bstage_n_ + n) * max_expert_;
-            cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.g, es.g);
-            cq_->memcpy(st + es.g, Ll.up_exps.p + (size_t) e * es.u, es.u);
-            cq_->memcpy(st + es.g + es.u, Ll.down_exps.p + (size_t) e * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per expert
+                cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+            } else {
+                cq_->memcpy(st, Ll.gate_exps.p + (size_t) e * es.g, es.g);
+                cq_->memcpy(st + es.g, Ll.up_exps.p + (size_t) e * es.u, es.u);
+                cq_->memcpy(st + es.g + es.u, Ll.down_exps.p + (size_t) e * es.d, es.d);
+            }
             idx[e] = n++;
         }
         pf_ev_[l % 2] = cq_->ext_oneapi_submit_barrier();
@@ -3390,15 +3438,19 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
             if (k == nst && nst < stage_n_ && !zc) {
                 staged[nst++] = e;
                 uint8_t * st = stage_ + (size_t) k * max_expert_;
-                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
-                q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-                q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+                if (slab_) {  // one contiguous host copy per expert
+                    q_.memcpy(st, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+                } else {
+                    q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
+                    q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+                    q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+                }
             }
             g = k < nst ? stage_ + (size_t) k * max_expert_ : nullptr;
             if (!g) {  // staging full: read the pinned copy directly
-                pg_h[i] = L.gate_exps.p + (size_t) e * es.g;
-                pu_h[i] = L.up_exps.p + (size_t) e * es.u;
-                pd_h[i] = L.down_exps.p + (size_t) e * es.d;
+                pg_h[i] = L.gate_exps.p + (size_t) e * (slab_ ? es.total : es.g);
+                pu_h[i] = L.up_exps.p + (size_t) e * (slab_ ? es.total : es.u);
+                pd_h[i] = L.down_exps.p + (size_t) e * (slab_ ? es.total : es.d);
                 continue;
             }
         }
@@ -4570,16 +4622,20 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         } else if (!pf_on_ && nstage < bstage_n_ && !getenv("Q4_ZEROCOPY")) {
             // copied (DMA) into the prompt staging area: the matrix kernels read scattered blocks, which PCIe serves badly
             uint8_t * st = bstage_ + (size_t) nstage++ * max_expert_;
-            q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
-            q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-            q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per expert
+                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.total, es.g + es.u + es.d);
+            } else {
+                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
+                q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+                q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            }
             g = st;
             u = g + es.g;
             d = u + es.u;
         } else {
-            g = L.gate_exps.p + (size_t) e * es.g;
-            u = L.up_exps.p + (size_t) e * es.u;
-            d = L.down_exps.p + (size_t) e * es.d;
+            g = L.gate_exps.p + (size_t) e * (slab_ ? es.total : es.g);
+            u = L.up_exps.p + (size_t) e * (slab_ ? es.total : es.u);
+            d = L.down_exps.p + (size_t) e * (slab_ ? es.total : es.d);
         }
         for (int s = 0; s < cnt[e]; s += tile) {
             tp[2 * nt] = off[e] + s;
@@ -7725,7 +7781,9 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
     static const bool cskip = getenv("Q4_CPU_SKIP") != nullptr;  // timing experiment only (wrong output): the handoff alone
     const int nc = cskip ? 0 : cpuj_host_[0];
     if (nc > 0) {
-        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
+        // host experts live in the per-expert [gate|up|down] slab: every section stride is es.total (slab_)
+        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p,
+                               slab_ ? es.total : es.g, slab_ ? es.total : es.u, slab_ ? es.total : es.d, D, FF};
         cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
         const float * cy = cy_host_;
         float * o = f_out_;
@@ -7748,9 +7806,13 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
         for (int j = 0; j < jb[0]; ++j) {
             const int m = jb[1 + 2 * j], v = jb[2 + 2 * j];
             uint8_t * dst = slot_ptr(il, v);
-            fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
-            fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);
-            ev = fq_->memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) m * es.d, es.d);
+            if (slab_) {  // one contiguous host copy per admitted expert
+                ev = fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.total, es.g + es.u + es.d);
+            } else {
+                fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
+                fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);
+                ev = fq_->memcpy(dst + es.g + es.u, L.down_exps.p + (size_t) m * es.d, es.d);
+            }
         }
         fill_ev_[il] = ev;
         fill_pend_[il] = 1;

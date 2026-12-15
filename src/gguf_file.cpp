@@ -1,6 +1,7 @@
 #include "gguf_file.h"
 
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -157,6 +158,10 @@ GgufFile::~GgufFile() {
 
 void GgufFile::release(const uint8_t * p, size_t n) const {
     if (!map_ || n == 0) return;
+    // A/B escape hatch: Q4_NO_DROP_GGUF=1 keeps the shard in the page cache (baseline comparison, M1 commit 4).
+    // The eviction itself is Linux-only already (madvise/posix_fadvise below); this only gates it off.
+    static const bool drop = getenv("Q4_NO_DROP_GGUF") == nullptr;
+    if (!drop) return;
     const uint8_t * base = (const uint8_t *) map_;
     const size_t pg = 4096, off = (size_t) (p - base);
     const size_t a = (off + pg - 1) / pg * pg, b = (off + n) / pg * pg;  // whole pages inside the range only
