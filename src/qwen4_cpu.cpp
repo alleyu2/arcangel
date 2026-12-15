@@ -267,6 +267,10 @@ bool CpuMoe::supports(uint32_t g, uint32_t d) {
 CpuMoe::CpuMoe(int threads) {
     if (threads <= 0) threads = getenv("Q4_CPU_THREADS") ? atoi(getenv("Q4_CPU_THREADS")) : 0;
     if (threads <= 0) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
+    if (getenv("Q4_CPU_CHUNK")) {  // A/B knob: experts per job chunk (>= 1); the default 1 keeps the base schedule
+        const int c = atoi(getenv("Q4_CPU_CHUNK"));
+        if (c >= 1) job_chunk_ = c;
+    }
     for (int i = 1; i < threads; ++i) workers_.emplace_back([this] { worker(); });
 }
 
@@ -285,7 +289,13 @@ void CpuMoe::worker() {
         int spins = 0;
         while ((g = gen_.load(std::memory_order_acquire)) == seen) {
             if (++spins < 400000) _mm_pause();  // ~several ms: decode layers come every ~0.3 ms
-            else gen_.wait(seen);
+            else {
+                // Dekker guard: register as a sleeper before the final check, so a notify between the check and the
+                // wait cannot be lost (parallel() only notifies while sleepers_ > 0)
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                if (gen_.load(std::memory_order_seq_cst) == seen) gen_.wait(seen);
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
         seen = g;
         if (stop_) return;
@@ -297,11 +307,10 @@ void CpuMoe::worker() {
 void CpuMoe::parallel(int n, const std::function<void(int, int)> & fn) {
     job_ = fn;
     job_n_ = n;
-    job_chunk_ = 1;
     next_ = 0;
     done_ = 0;
-    gen_.fetch_add(1, std::memory_order_release);
-    gen_.notify_all();
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleepers_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();  // only wake the workers actually asleep
     for (int i; (i = next_.fetch_add(job_chunk_)) < job_n_;) job_(i, std::min(job_n_, i + job_chunk_));
     while (done_.load(std::memory_order_acquire) < (int) workers_.size()) _mm_pause();
 }

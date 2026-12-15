@@ -41,6 +41,7 @@ private:
     int job_n_ = 0, job_chunk_ = 1;
     std::atomic<int> next_{0}, done_{0};
     std::atomic<uint32_t> gen_{0};
+    std::atomic<int> sleepers_{0};  // workers parked in gen_.wait(); parallel() notifies only when > 0 (Dekker-guarded)
     std::atomic<bool> stop_{false};
     std::vector<float> act_, xd_, ad_, xfs_, afs_, xds_, ads_;
     std::vector<int8_t> xq_, aq_;
