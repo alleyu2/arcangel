@@ -676,9 +676,10 @@ __attribute__((target("avx2,fma"))) void mdot_q5_kr_avx2(const W & w, size_t row
 }
 
 // ---- the 2-bit and 1-bit formats of UD-Q2_K_XL's experts (Q2_0R, IQ2_SR, IQ2_XXSR, IQ2_XSR, IQ1_SR): each 32-value
-// chunk c of a row decoded to int8 values and a scale for its first and second 16 values (sa, sb), then the int8 dot
-// products above. Ported from the GPU decoders (kernels.h, lane_dot); the values are small integers in every format
-// (IQ2 grids: 8, 25, 43; Q2_0: -1..2; IQ1_S: 8 x grid +- 1, the +-1/8 delta folded in with the scale / 8).
+// chunk c of a row decoded to int8 values and a scale for its first and second 16 values (sa, sb). Ported from the GPU
+// decoders (kernels.h, lane_dot); the values are small integers in every format (IQ2 grids: 8, 25, 43; Q2_0: -1..2;
+// IQ1_S: 8 x grid +- 1, the +-1/8 delta folded in with the scale / 8). The dec_* functions below (byte by byte) are the
+// scalar path; the AVX2 path (V* further down) decodes the same values in registers.
 using DecFn = void (*)(const W &, size_t, int, int8_t *, float &, float &);
 
 inline uint32_t word_at(const uint8_t * p, int i) {
@@ -761,60 +762,163 @@ template <DecFn F> float dot_dec_scalar(const W & w, size_t row, int cols, const
     return acc;
 }
 
-template <DecFn F>
-__attribute__((target("avx2,fma"))) float dot_dec_avx2(const W & w, size_t row, int cols, const int8_t * xq, const float * xd) {
-    alignas(32) int8_t v[32];
-    __m256 acc = _mm256_setzero_ps();
-    for (int c = 0; c < cols / 32; ++c) {
-        float sa, sb;
-        F(w, row, c, v, sa, sb);
-        const __m256i wv = _mm256_load_si256((const __m256i *) v);
-        const __m256i xv = _mm256_loadu_si256((const __m256i *) (xq + 32 * c));
-        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot32(wv, xv)), _mm256_set_m128(_mm_set1_ps(sb * xd[c]), _mm_set1_ps(sa * xd[c])), acc);
-    }
-    return hsum(acc);
-}
-
 template <DecFn F> void mdot_dec_scalar(const W & w, size_t row, int cols, int m, const int8_t * const * xs, const float * const * xds, float * out) {
     for (int j = 0; j < m; ++j) out[j] = dot_dec_scalar<F>(w, row, cols, xs[j], xds[j]);
 }
 
-// one decode of the row's chunk, against M token vectors (signed int8, as mdot_q8_m)
-template <DecFn F, int M>
-__attribute__((target("avx2,fma"))) inline void mdot_dec_m(const W & w, size_t row, int cols, const int8_t * const * xs,
-                                                          const float * const * xds, float * out) {
+// AVX2: a chunk decoded in registers, as unsigned magnitudes (wu) and a sign vector (sm: the sign of each value, 0 for
+// a zero value); the signs are applied to the activations (_mm256_sign_epi8) and maddubs multiplies the magnitudes
+// (at most 43 in the IQ2 grids, 9 in IQ1_S, 2 in Q2_0: 2 x 43 x 127 < 32767, no saturation) by the signed activations.
+// The codebook words of a chunk are gathered with scalar loads into an aligned array and loaded as one vector (AVX2
+// gathers are slower than that on Zen 2). sc: the scale of each int32 lane of the madd result (lanes 0-3: the first
+// 16 values, 4-7: the second).
+
+// bit i of sg -> -1 in byte i if set, +1 if clear (for _mm256_sign_epi8)
+__attribute__((target("avx2,fma"))) inline __m256i signmask32(uint32_t sg) {
+    const __m256i sh = _mm256_set_epi64x(0x0303030303030303ll, 0x0202020202020202ll, 0x0101010101010101ll, 0);
+    const __m256i bm = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i b = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) sg), sh), bm);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(b, bm), _mm256_set1_epi8(1));
+}
+
+__attribute__((target("avx2,fma"))) inline __m256 scale2(float sa, float sb) { return _mm256_set_m128(_mm_set1_ps(sb), _mm_set1_ps(sa)); }
+
+__attribute__((target("avx2,fma"))) inline __m256i grid4(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3) {
+    alignas(32) uint64_t g[4] = {g0, g1, g2, g3};
+    return _mm256_load_si256((const __m256i *) g);
+}
+
+struct VQ2_0 {  // 2-bit values q - 1 (-1..2), a scale per 64
+    const uint8_t * v;
+    const uint8_t * a;
+    VQ2_0(const W & w, size_t row) : v(w.p + row * w.row_bytes), a(w.aux + row * w.aux_row_bytes) {}
+    __attribute__((target("avx2,fma"))) inline void chunk(int c, __m256i & wu, __m256i & sm, __m256 & sc) const {
+        // the chunk's 32 x 2 bits (value j at bit 2j): sk = byte b holds value 4b + k, interleaved back to value order
+        const __m128i raw = _mm_loadl_epi64((const __m128i *) (v + 8 * c));
+        const __m128i m3 = _mm_set1_epi8(3);
+        const __m128i s0 = _mm_and_si128(raw, m3), s1 = _mm_and_si128(_mm_srli_epi16(raw, 2), m3);
+        const __m128i s2 = _mm_and_si128(_mm_srli_epi16(raw, 4), m3), s3 = _mm_and_si128(_mm_srli_epi16(raw, 6), m3);
+        const __m128i p01 = _mm_unpacklo_epi8(s0, s1), p23 = _mm_unpacklo_epi8(s2, s3);
+        const __m256i q = _mm256_set_m128i(_mm_unpackhi_epi16(p01, p23), _mm_unpacklo_epi16(p01, p23));
+        sm = _mm256_sub_epi8(q, _mm256_set1_epi8(1));
+        wu = _mm256_abs_epi8(sm);
+        sc = _mm256_set1_ps(q::f16(a + 2 * (c / 2)));
+    }
+};
+
+struct VIQ2_S {  // grid index bytes, a word of sign bits, qh + two 4-bit scales a chunk, d a 256
+    const uint8_t * v;
+    const uint8_t * a;
+    const uint8_t * a2;
+    float d = 0.0f;
+    VIQ2_S(const W & w, size_t row) : v(w.p + row * w.row_bytes), a(w.aux + row * w.aux_row_bytes), a2(w.aux2 + row * w.aux2_row_bytes) {}
+    __attribute__((target("avx2,fma"))) inline void chunk(int c, __m256i & wu, __m256i & sm, __m256 & sc) {
+        if ((c & 7) == 0) d = q::f16(a2 + (c / 8) * 2) * 0.25f;
+        const uint8_t * ix = v + 8 * c;
+        const uint32_t qh = a[2 * c], s = a[2 * c + 1];
+        wu = grid4(tables::iq2s_grid[ix[0] | ((qh << 8) & 0x300)], tables::iq2s_grid[ix[1] | ((qh << 6) & 0x300)],
+                   tables::iq2s_grid[ix[2] | ((qh << 4) & 0x300)], tables::iq2s_grid[ix[3] | ((qh << 2) & 0x300)]);
+        sm = signmask32(word_at(ix, 1));
+        sc = scale2(d * (0.5f + (float) (s & 0xf)), d * (0.5f + (float) (s >> 4)));
+    }
+};
+
+struct VIQ2_XXS {  // grid index bytes, a word of 4 x 7 sign bits + a 4-bit scale a chunk, d a 256
+    const uint8_t * v;
+    const uint8_t * a;
+    float d = 0.0f;
+    VIQ2_XXS(const W & w, size_t row) : v(w.p + row * w.row_bytes), a(w.aux + row * w.aux_row_bytes) {}
+    __attribute__((target("avx2,fma"))) inline void chunk(int c, __m256i & wu, __m256i & sm, __m256 & sc) {
+        if ((c & 7) == 0) d = q::f16(a + (c / 8) * 2) * 0.25f;
+        const uint8_t * ix = v + 8 * c;
+        const uint32_t a1 = word_at(ix, 1);
+        const uint8_t * ks = tables::ksigns_iq2xs;
+        wu = grid4(tables::iq2xxs_grid[ix[0]], tables::iq2xxs_grid[ix[1]], tables::iq2xxs_grid[ix[2]], tables::iq2xxs_grid[ix[3]]);
+        sm = signmask32(ks[a1 & 127] | (uint32_t) ks[(a1 >> 7) & 127] << 8 | (uint32_t) ks[(a1 >> 14) & 127] << 16 |
+                        (uint32_t) ks[(a1 >> 21) & 127] << 24);
+        sc = _mm256_set1_ps(d * (0.5f + (float) (a1 >> 28)));
+    }
+};
+
+struct VIQ2_XS {  // 4 x 16 bits (9-bit grid index, 7 sign bits) + two 4-bit scales a chunk, d a 256
+    const uint8_t * v;
+    const uint8_t * a;
+    const uint8_t * a2;
+    float d = 0.0f;
+    VIQ2_XS(const W & w, size_t row) : v(w.p + row * w.row_bytes), a(w.aux + row * w.aux_row_bytes), a2(w.aux2 + row * w.aux2_row_bytes) {}
+    __attribute__((target("avx2,fma"))) inline void chunk(int c, __m256i & wu, __m256i & sm, __m256 & sc) {
+        if ((c & 7) == 0) d = q::f16(a2 + (c / 8) * 2) * 0.25f;
+        uint16_t u[4];
+        std::memcpy(u, v + 8 * c, 8);
+        const uint32_t u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
+        const uint8_t * ks = tables::ksigns_iq2xs;
+        wu = grid4(tables::iq2xs_grid[u0 & 511], tables::iq2xs_grid[u1 & 511], tables::iq2xs_grid[u2 & 511], tables::iq2xs_grid[u3 & 511]);
+        sm = signmask32(ks[u0 >> 9] | (uint32_t) ks[u1 >> 9] << 8 | (uint32_t) ks[u2 >> 9] << 16 | (uint32_t) ks[u3 >> 9] << 24);
+        const uint32_t s = a[c];
+        sc = scale2(d * (0.5f + (float) (s & 0xf)), d * (0.5f + (float) (s >> 4)));
+    }
+};
+
+struct VIQ1_S {  // 4 grid index bytes + 16 bits (3 high index bits x 4, 3-bit scale, delta sign) a chunk, d a 256
+    const uint8_t * v;
+    const uint8_t * a;
+    const uint8_t * a2;
+    float d = 0.0f;
+    VIQ1_S(const W & w, size_t row) : v(w.p + row * w.row_bytes), a(w.aux + row * w.aux_row_bytes), a2(w.aux2 + row * w.aux2_row_bytes) {}
+    __attribute__((target("avx2,fma"))) inline void chunk(int c, __m256i & wu, __m256i & sm, __m256 & sc) {
+        if ((c & 7) == 0) d = q::f16(a2 + (c / 8) * 2) * 0.125f;
+        const uint8_t * ix = v + 4 * c;  // 128 values: one word of 4 grid bytes per chunk
+        const uint32_t qh = q::rd16(a + 2 * c);
+        const __m256i g = grid4(tables::iq1s_grid[ix[0] | ((qh << 8) & 0x700)], tables::iq1s_grid[ix[1] | ((qh << 5) & 0x700)],
+                                tables::iq1s_grid[ix[2] | ((qh << 2) & 0x700)], tables::iq1s_grid[ix[3] | ((qh >> 1) & 0x700)]);
+        // 8 x grid (-1, 0, 1) +- 1: the delta, +-1/8 of a grid step, x 8 (the scale / 8)
+        sm = _mm256_add_epi8(_mm256_sign_epi8(_mm256_set1_epi8(8), g), _mm256_set1_epi8(qh & 0x8000 ? -1 : 1));
+        wu = _mm256_abs_epi8(sm);
+        sc = _mm256_set1_ps(d * (float) (2 * ((qh >> 12) & 7) + 1));
+    }
+};
+
+// one decode of each of the row's chunks, against M token vectors (signed int8)
+template <class V, int M>
+__attribute__((target("avx2,fma"))) inline void vdot_m(const W & w, size_t row, int cols, const int8_t * const * xs,
+                                                      const float * const * xds, float * out) {
     const __m256i ones = _mm256_set1_epi16(1);
-    alignas(32) int8_t v[32];
+    V dec(w, row);
     __m256 acc[M];
     for (int j = 0; j < M; ++j) acc[j] = _mm256_setzero_ps();
     for (int c = 0; c < cols / 32; ++c) {
-        float sa, sb;
-        F(w, row, c, v, sa, sb);
-        const __m256i wv = _mm256_load_si256((const __m256i *) v);
-        const __m256i ws = _mm256_sign_epi8(wv, wv);
-        const __m256 sc = _mm256_set_m128(_mm_set1_ps(sb), _mm_set1_ps(sa));
+        __m256i wu, sm;
+        __m256 sc;
+        dec.chunk(c, wu, sm, sc);
 #pragma GCC unroll 8
         for (int j = 0; j < M; ++j) {
             const __m256i xv = _mm256_loadu_si256((const __m256i *) (xs[j] + 32 * c));
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ws, _mm256_sign_epi8(xv, wv)), ones);
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, _mm256_sign_epi8(xv, sm)), ones);
             acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(sc, _mm256_broadcast_ss(xds[j] + c)), acc[j]);
         }
     }
     for (int j = 0; j < M; ++j) out[j] = hsum(acc[j]);
 }
 
-template <DecFn F>
+template <class V>
+__attribute__((target("avx2,fma"))) float dot_dec_avx2(const W & w, size_t row, int cols, const int8_t * xq, const float * xd) {
+    float o;
+    vdot_m<V, 1>(w, row, cols, &xq, &xd, &o);
+    return o;
+}
+
+template <class V>
 __attribute__((target("avx2,fma"))) void mdot_dec_avx2(const W & w, size_t row, int cols, int m, const int8_t * const * xs,
                                                        const float * const * xds, float * out) {
     switch (m) {
-        case 1: return mdot_dec_m<F, 1>(w, row, cols, xs, xds, out);
-        case 2: return mdot_dec_m<F, 2>(w, row, cols, xs, xds, out);
-        case 3: return mdot_dec_m<F, 3>(w, row, cols, xs, xds, out);
-        case 4: return mdot_dec_m<F, 4>(w, row, cols, xs, xds, out);
-        case 5: return mdot_dec_m<F, 5>(w, row, cols, xs, xds, out);
-        case 6: return mdot_dec_m<F, 6>(w, row, cols, xs, xds, out);
-        case 7: return mdot_dec_m<F, 7>(w, row, cols, xs, xds, out);
-        default: return mdot_dec_m<F, 8>(w, row, cols, xs, xds, out);
+        case 1: return vdot_m<V, 1>(w, row, cols, xs, xds, out);
+        case 2: return vdot_m<V, 2>(w, row, cols, xs, xds, out);
+        case 3: return vdot_m<V, 3>(w, row, cols, xs, xds, out);
+        case 4: return vdot_m<V, 4>(w, row, cols, xs, xds, out);
+        case 5: return vdot_m<V, 5>(w, row, cols, xs, xds, out);
+        case 6: return vdot_m<V, 6>(w, row, cols, xs, xds, out);
+        case 7: return vdot_m<V, 7>(w, row, cols, xs, xds, out);
+        default: return vdot_m<V, 8>(w, row, cols, xs, xds, out);
     }
 }
 
@@ -832,9 +936,9 @@ DecFn dec_of(uint32_t ktype) {
 using MDotFn = void (*)(const W &, size_t, int, int, const int8_t * const *, const float * const *, float *);
 MDotFn mpick(uint32_t ktype, bool avx2) {
     switch (ktype) {
-#define INK_DEC(T, F) case T: return avx2 ? mdot_dec_avx2<F> : mdot_dec_scalar<F>;
-        INK_DEC(q::Q2_0R, dec_q2_0) INK_DEC(q::IQ2_SR, dec_iq2_s) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs) INK_DEC(q::IQ2_XSR, dec_iq2_xs)
-        INK_DEC(q::IQ1_SR, dec_iq1_s)
+#define INK_DEC(T, F, V) case T: return avx2 ? mdot_dec_avx2<V> : mdot_dec_scalar<F>;
+        INK_DEC(q::Q2_0R, dec_q2_0, VQ2_0) INK_DEC(q::IQ2_SR, dec_iq2_s, VIQ2_S) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs, VIQ2_XXS)
+        INK_DEC(q::IQ2_XSR, dec_iq2_xs, VIQ2_XS) INK_DEC(q::IQ1_SR, dec_iq1_s, VIQ1_S)
 #undef INK_DEC
         default: break;
     }
@@ -850,9 +954,9 @@ MDotFn mpick(uint32_t ktype, bool avx2) {
 using DotFn = float (*)(const W &, size_t, int, const int8_t *, const float *);
 DotFn pick(uint32_t ktype, bool avx2) {
     switch (ktype) {
-#define INK_DEC(T, F) case T: return avx2 ? dot_dec_avx2<F> : dot_dec_scalar<F>;
-        INK_DEC(q::Q2_0R, dec_q2_0) INK_DEC(q::IQ2_SR, dec_iq2_s) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs) INK_DEC(q::IQ2_XSR, dec_iq2_xs)
-        INK_DEC(q::IQ1_SR, dec_iq1_s)
+#define INK_DEC(T, F, V) case T: return avx2 ? dot_dec_avx2<V> : dot_dec_scalar<F>;
+        INK_DEC(q::Q2_0R, dec_q2_0, VQ2_0) INK_DEC(q::IQ2_SR, dec_iq2_s, VIQ2_S) INK_DEC(q::IQ2_XXSR, dec_iq2_xxs, VIQ2_XXS)
+        INK_DEC(q::IQ2_XSR, dec_iq2_xs, VIQ2_XS) INK_DEC(q::IQ1_SR, dec_iq1_s, VIQ1_S)
 #undef INK_DEC
         default: break;
     }

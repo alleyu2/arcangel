@@ -9,12 +9,16 @@
 // only the summation order differs and a wrong weight decode shows plainly (limit 1e-3). The error against a float
 // reference is printed too, for information: the int8 activations alone cost 1-13% of the output on random inputs,
 // the same for every format (and as on the GPU's int8 paths).
+// INK_CPU_BENCH=N also times each layer: the median of N calls of run (one token) and of run_batch (4 tokens), with
+// fresh random experts per call.
 #include "cpu_experts.h"
 #include "device.h"
 #include "gguf_file.h"
 #include "model.h"
 #include "quant.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -178,6 +182,45 @@ int main(int argc, char ** argv) {
             worst = std::max({worst, e1, eb});
             std::printf("%-5s layer %2d: %-7s / %-7s  relative error, against int8 activations: one token %.2e, batch of %d %.2e"
                         " (against float: %.2e)\n", ok ? "ok" : "FAIL", ip, tig->name, tid->name, e1, NB, eb, ef);
+            // INK_CPU_BENCH=N: time N one-token calls (run) and N calls for 4 tokens (run_batch), fresh random experts each
+            if (const char * be = getenv("INK_CPU_BENCH")) {
+                const int iters = std::max(1, std::atoi(be)), NT = 4;
+                std::vector<double> t1v, t4v;
+                std::vector<float> bx((size_t) NT * D), bw((size_t) NT * nu, 1.0f / nu), by((size_t) NT * D);
+                std::vector<int32_t> bi((size_t) NT * nu);
+                for (auto & v : bx) v = nd(rng);
+                std::uniform_int_distribution<int> be_(0, h.n_expert - 1);
+                auto pick_ids = [&](int n) {
+                    for (int t = 0; t < n; ++t)
+                        for (int k = 0; k < nu; ++k) {
+                            int e;
+                            bool dup;
+                            do {
+                                e = be_(rng);
+                                dup = false;
+                                for (int j = 0; j < k; ++j) dup |= bi[(size_t) t * nu + j] == e;
+                            } while (dup);
+                            bi[(size_t) t * nu + k] = e;
+                        }
+                };
+                for (int it = 0; it < iters + 3; ++it) {
+                    pick_ids(1);
+                    auto a = std::chrono::steady_clock::now();
+                    cpu.run(gu, nullptr, dn, nullptr, bx.data(), bi.data(), bw.data(), nu, nff, D, h.situ_beta, h.situ_lb, by.data());
+                    auto b = std::chrono::steady_clock::now();
+                    pick_ids(NT);
+                    auto c = std::chrono::steady_clock::now();
+                    cpu.run_batch(gu, nullptr, dn, nullptr, bx.data(), bi.data(), bw.data(), NT, nu, nff, D, h.situ_beta, h.situ_lb, by.data());
+                    auto d = std::chrono::steady_clock::now();
+                    if (it < 3) continue;  // warm-up
+                    t1v.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+                    t4v.push_back(std::chrono::duration<double, std::micro>(d - c).count());
+                }
+                std::sort(t1v.begin(), t1v.end());
+                std::sort(t4v.begin(), t4v.end());
+                std::printf("bench layer %2d: %-7s / %-7s  run (1 token) median %.1f us, run_batch (%d tokens) median %.1f us\n", ip, tig->name,
+                            tid->name, t1v[t1v.size() / 2], NT, t4v[t4v.size() / 2]);
+            }
             for (void * a : allocs) sycl::free(a, q);
         }
         std::printf("%d layers tested, worst relative error %.2e (limit 1e-3): %s\n", tested, worst, failed || !tested ? "FAILED" : "ok");
