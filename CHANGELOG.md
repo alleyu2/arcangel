@@ -20,7 +20,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   the CPU kernels did not read, so every expert missing from the VRAM cache was read by the GPU over PCIe. The CPU
   now reads IQ3_XXS too (IQ3_S and IQ4_XS down were added in #18). When the CPU still does not compute the misses
   (other formats, `Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C) the start-up log says why. `test-qwen4-cpu` checks
-  the CPU kernels against the file's weights.
+  the CPU kernels against the file's weights. Arc Pro B50, 256k context, 8-bit K/V (165 of 256 experts cached): 500
+  tokens after an 80k-90k prompt at 67-71 tok/s, against 65-70 with the misses read over PCIe.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
