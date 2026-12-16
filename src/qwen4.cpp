@@ -1831,13 +1831,14 @@ namespace ink::qwen4 {
 
 
 // the planes of the repacked expert formats (see IQ3_XXSR), every expert's matrix on its own; threads over experts
-void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp, size_t dst_stride = 0) {
     const size_t nb = cols / 32, nsb = cols / 256;
     const size_t bs = type == q::IQ3_XXS ? 98 : type == q::IQ3_S ? 110 : 136;
     const size_t mat = (size_t) rows * nsb * bs;
+    const size_t dstride = dst_stride ? dst_stride : mat;
     auto one = [&](int e) {
         const uint8_t * s0 = src + (size_t) e * mat;
-        uint8_t * d0 = dst + (size_t) e * mat;
+        uint8_t * d0 = dst + (size_t) e * dstride;
         for (int r = 0; r < rows; ++r)
             for (size_t sb = 0; sb < nsb; ++sb) {
                 const uint8_t * b = s0 + ((size_t) r * nsb + sb) * bs;
@@ -1876,14 +1877,15 @@ void repack_experts(uint32_t type, const uint8_t * src, uint8_t * dst, int cols,
 }
 
 // K-quant experts into Q4_KE / Q5_KE / Q6_KE (lossless, the same bytes; layouts at the top)
-void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp) {
+void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int cols, int rows, int n_exp, size_t dst_stride = 0) {
     if (type == q::Q5_1) return;  // UD-Q5_K_XL: Q5_1 experts stay in their raw file layout (24-byte blocks)
     const size_t nb = cols / 32, nsb = cols / 256, R = rows;
     const size_t bs = type == q::Q8_0 ? 34 : type == q::Q4_K ? 144 : type == q::Q5_K ? 176 : 210;
     const size_t mat = R * (type == q::Q8_0 ? nb : nsb) * bs;
+    const size_t dstride = dst_stride ? dst_stride : mat;
     auto one = [&](int e) {
         const uint8_t * s0 = src + (size_t) e * mat;
-        uint8_t * d0 = dst + (size_t) e * mat;
+        uint8_t * d0 = dst + (size_t) e * dstride;
         if (type == q::Q8_0) {  // planar: the int8 values contiguous, the f16 scales contiguous after them
             for (size_t r = 0; r < R; ++r)
                 for (size_t j = 0; j < nb; ++j) {
@@ -2259,6 +2261,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
     out_hc_up = dev("output_hc_up.weight");
+    host_slab = getenv("Q4_NO_HOST_INTERLEAVE") == nullptr;
     layers.resize(blocks);
     for (int il = 0; il < blocks; ++il) {
         Layer & L = layers[il];
@@ -2298,9 +2301,51 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        if (host_slab) {
+            // Direct-into-slab load: allocate one [gate|up|down] slab per layer and repack straight from GGUF mmap.
+            const GgufTensor & tg = need(f, b + "ffn_gate_exps.weight");
+            const GgufTensor & tu = need(f, b + "ffn_up_exps.weight");
+            const GgufTensor & td = need(f, b + "ffn_down_exps.weight");
+            const size_t g = (size_t) tg.ne[1] * row_bytes_of(tg.type, tg.ne[0]);
+            const size_t u = (size_t) tu.ne[1] * row_bytes_of(tu.type, tu.ne[0]);
+            const size_t d = (size_t) td.ne[1] * row_bytes_of(td.type, td.ne[0]);
+            const size_t total = (g + u + d + 255) / 256 * 256;
+            const size_t slab_bytes = (size_t) hp.n_expert * total;
+            uint8_t * slab = sycl::malloc_host<uint8_t>(slab_bytes, q_);
+            if (!slab) throw std::runtime_error("qwen4: host expert slab allocation failed");
+            allocs_.push_back(slab);
+            host_bytes += slab_bytes;
+            auto load_slab = [&](const GgufTensor & t, uint8_t * dst, size_t mat) {
+                Wt w{};
+                w.type = w.ktype = t.type;
+                for (int i = 0; i < 3; ++i) w.ne[i] = t.ne[i];
+                w.row_bytes = row_bytes_of(t.type, t.ne[0]);
+                const bool rp = t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
+                                (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
+                const bool rpk = t.ne[2] > 1 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
+                                 ((t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K) ? t.ne[0] % 256 == 0 : t.type == q::Q8_0 && t.ne[0] % 32 == 0);
+                if (rp) {
+                    repack_experts(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2], total);
+                    w.ktype = t.type == q::IQ3_XXS ? IQ3_XXSR : t.type == q::IQ3_S ? IQ3_SR : IQ4_XSR;
+                } else if (rpk) {
+                    repack_experts_k(t.type, t.data, dst, (int) t.ne[0], (int) t.ne[1], (int) t.ne[2], total);
+                    w.ktype = t.type == q::Q8_0 ? Q8_0E : t.type == q::Q4_K ? Q4_KE : t.type == q::Q5_K ? Q5_KE : Q6_KE;
+                } else {
+                    for (size_t e = 0; e < (size_t) t.ne[2]; ++e)
+                        std::memcpy(dst + e * total, t.data + e * mat, mat);
+                }
+                f.release(t.data, t.n_bytes);
+                w.p = dst;
+                return w;
+            };
+            L.gate_exps = load_slab(tg, slab, g);
+            L.up_exps   = load_slab(tu, slab + g, u);
+            L.down_exps = load_slab(td, slab + g + u, d);
+        } else {
+            L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
+            L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
+            L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        }
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2314,39 +2359,6 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.head_up = dev(b + "nextn.hc_head_up.weight");
         }
         (void) opt;
-    }
-    // M1 commit 4: one contiguous host slab per layer, [gate | up | down] per expert (the layout a VRAM slot uses),
-    // so an admitted expert streams to VRAM with one host->VRAM copy instead of three. The per-tensor originals are
-    // freed right after the copy; the slab is owned by allocs_ (freed by ~Model). The experts are always loaded
-    // host-resident above, so Q4_NO_HOST_INTERLEAVE is the only switch. Bit-exact: same bytes in the same slot
-    // layout, only the host-side arrangement (and the copy count) changes.
-    host_slab = getenv("Q4_NO_HOST_INTERLEAVE") == nullptr;
-    if (host_slab) {
-        for (size_t il = 0; il < layers.size(); ++il) {
-            Layer & L = layers[il];
-            const size_t g = (size_t) L.gate_exps.ne[1] * L.gate_exps.row_bytes;
-            const size_t u = (size_t) L.up_exps.ne[1] * L.up_exps.row_bytes;
-            const size_t d = (size_t) L.down_exps.ne[1] * L.down_exps.row_bytes;
-            const size_t total = (g + u + d + 255) / 256 * 256;  // 256-byte-aligned slot stride, as in Engine
-            uint8_t * slab = sycl::malloc_host<uint8_t>((size_t) hp.n_expert * total, q_);
-            if (!slab) throw std::runtime_error("qwen4: host expert slab allocation failed");
-            allocs_.push_back(slab);
-            for (size_t e = 0; e < (size_t) hp.n_expert; ++e) {
-                uint8_t * dst = slab + e * total;
-                std::memcpy(dst, L.gate_exps.p + e * g, g);
-                std::memcpy(dst + g, L.up_exps.p + e * u, u);
-                std::memcpy(dst + g + u, L.down_exps.p + e * d, d);
-            }
-            void * olds[3] = {L.gate_exps.p, L.up_exps.p, L.down_exps.p};
-            L.gate_exps.p = slab;
-            L.up_exps.p = slab + g;
-            L.down_exps.p = slab + g + u;
-            for (void * old : olds) {  // the originals are tracked in allocs_: drop the entries, free the buffers
-                auto it = std::find(allocs_.begin(), allocs_.end(), old);
-                if (it != allocs_.end()) allocs_.erase(it);
-                sycl::free(old, q_);
-            }
-        }
     }
     const GgufTensor & pt = need(*f1_, "per_layer_token_embd.weight");
     ple_table = pt.data;
