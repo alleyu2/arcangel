@@ -356,12 +356,9 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
     BlkW o;
     o.mn = 0.0f;
     if constexpr (T == q::Q8_0R || T == Q8_0E) {
-        const sycl::int4 * wv = (const sycl::int4 *) (rr.p + 32 * ib);
-        const sycl::int4 a = wv[0], b = wv[1];
-        for (int k = 0; k < 4; ++k) {
-            o.w[k] = a[k];
-            o.w[4 + k] = b[k];
-        }
+        const sycl::vec<int32_t, 8> wv = *(const sycl::vec<int32_t, 8> *) (rr.p + 32 * ib);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o.w[k] = wv[k];
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) (rr.a + 2 * ib));
     } else if constexpr (T == q::Q8_0) {
         // raw 34-byte blocks: f16 d, then 32 int8 values
@@ -4977,15 +4974,21 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
 #pragma unroll
                         for (int t = 0; t < NT; ++t)
                             if (NT == 1 || t < T) {
-                                const sycl::int4 * xv = (const sycl::int4 *) (xq + (size_t) t * cols + 32 * ib);
-                                const sycl::int4 x0 = xv[0], x1 = xv[1];
-                                const float xdb = xd[t * nb + ib], xsb = xs[t * nb + ib];
+                                const sycl::vec<int32_t, 8> xv = *(const sycl::vec<int32_t, 8> *) (xq + (size_t) t * cols + 32 * ib);
+                                const float xdb = xd[t * nb + ib];
+                                constexpr bool no_mn = (FX == q::Q8_0R || FX == Q8_0E || FX == q::Q8_0);
+                                const float xsb = no_mn ? 0.0f : xs[t * nb + ib];
 #pragma unroll
                                 for (int j = 0; j < NR; ++j) {
                                     int32_t i0 = 0, i1 = 0;
-                                    for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], x0[k], i0);
-                                    for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], x1[k], i1);
-                                    acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1) - b[j].mn * xsb;
+#pragma unroll
+                                    for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], xv[k], i0);
+#pragma unroll
+                                    for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], xv[4 + k], i1);
+                                    if constexpr (no_mn)
+                                        acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1);
+                                    else
+                                        acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1) - b[j].mn * xsb;
                                 }
                             }
                     }
@@ -5044,6 +5047,12 @@ template <uint32_t F> void fmv_v(sycl::queue & q, const FSegs & S, int cols, int
         }
         if (S.total > 65536 && ev4) return fmv_t<F, 4, 1>(q, S, cols, T, xq, xd, xs);
         if (!ev2) return fmv_t<F, 1, 2>(q, S, cols, T, xq, xd, xs);
+        if constexpr (F == q::Q8_0R) {
+            static const bool ks1 = !getenv("Q4_NO_Q8_KS1");
+            static const bool nr4 = getenv("Q4_Q8_NR4") != nullptr;
+            if (nr4 && ev4 && S.total >= 4096) return fmv_t<F, 4, 1>(q, S, cols, T, xq, xd, xs);
+            if (ks1 && S.total >= 2048) return fmv_t<F, 2, 1>(q, S, cols, T, xq, xd, xs);
+        }
         if (cols >= 4096) return fmv_t<F, 2, 4>(q, S, cols, T, xq, xd, xs);
         return fmv_t<F, 2, 2>(q, S, cols, T, xq, xd, xs);
     }
@@ -5332,68 +5341,87 @@ void k_hcpre(sycl::queue & q, int T, float * res, const float * out, const float
 template <int NT>
 void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float * out, const float * inj, int inj_stride, const float * w,
             float * xn, const Wt & down, float * lo, int ldlo, float alpha, float eps) {
-    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = HCPD_NR, RPG = 16 / KS * NR;
+    constexpr int D = 2048, HD = 8192, NBK = HD / 32, KS = 4, NR = HCPD_NR, RPG = 32 / KS * NR;
     const int rows = (int) down.ne[1];
     const int groups = (rows + RPG - 1) / RPG;
     if (down.ktype != q::Q8_0R || down.ne[0] != HD || rows % NR) throw std::runtime_error("qwen4 fused: hc down format");
     const uint8_t * wp = down.p, * wa = down.aux;
     const size_t rb = down.row_bytes, arb = down.arb;
     sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
-        sycl::local_accessor<int8_t, 1> xq8(NT * HD, cgh);
-        sycl::local_accessor<float, 1> xdl(NT * NBK, cgh), red(16, cgh), part(16 * NR * NT, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::local_accessor<sycl::int4, 1> xq8(NT * (HD / 16), cgh);
+        sycl::local_accessor<float, 1> xdl(NT * NBK, cgh), red(32, cgh), part(32 * NR * NT, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) groups * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
-            const int e0 = l * 32, s = l / 64;
-            const bool writer = l % groups == g;
-            for (int t = 0; t < T; ++t) {
+            const int half = l >> 8, lt = l & 255, sgl = sgid & 15;
+            const int e0 = lt * 32, s = lt >> 6;
+            const bool writer = lt % groups == g;
+            for (int tb = 0; tb < T; tb += 2) {
+                const int t = tb + half;
+                const bool active = t < T;
                 float v[32];
-                const float * r = rin + (size_t) t * HD + e0;
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const sycl::float4 a = *(const sycl::float4 *) (r + 4 * k);
-                    v[4 * k] = a[0], v[4 * k + 1] = a[1], v[4 * k + 2] = a[2], v[4 * k + 3] = a[3];
-                }
-                if (out) {
-                    const float gsc = 2.0f / (1.0f + sycl::exp(-inj[(size_t) t * inj_stride + s]));
-                    const float * o = out + (size_t) t * D + (e0 % D);
+                float ss = 0.0f;
+                if (active) {
+                    const float * r = rin + (size_t) t * HD + e0;
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
-                        const sycl::float4 a = *(const sycl::float4 *) (o + 4 * k);
-                        v[4 * k] += a[0] * gsc, v[4 * k + 1] += a[1] * gsc, v[4 * k + 2] += a[2] * gsc, v[4 * k + 3] += a[3] * gsc;
+                        const sycl::float4 a = *(const sycl::float4 *) (r + 4 * k);
+                        v[4 * k] = a[0], v[4 * k + 1] = a[1], v[4 * k + 2] = a[2], v[4 * k + 3] = a[3];
                     }
-                    if (rout && writer) {
-                        float * ro = rout + (size_t) t * HD + e0;
+                    if (out) {
+                        const float gsc = 2.0f / (1.0f + sycl::exp(-inj[(size_t) t * inj_stride + s]));
+                        const float * o = out + (size_t) t * D + (e0 % D);
 #pragma unroll
-                        for (int k = 0; k < 8; ++k) *(sycl::float4 *) (ro + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                        for (int k = 0; k < 8; ++k) {
+                            const sycl::float4 a = *(const sycl::float4 *) (o + 4 * k);
+                            v[4 * k] += a[0] * gsc, v[4 * k + 1] += a[1] * gsc, v[4 * k + 2] += a[2] * gsc, v[4 * k + 3] += a[3] * gsc;
+                        }
+                        if (rout && writer) {
+                            float * ro = rout + (size_t) t * HD + e0;
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) *(sycl::float4 *) (ro + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                        }
                     }
+#pragma unroll
+                    for (int k = 0; k < 32; ++k) ss += v[k] * v[k];
                 }
-                float ss = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 32; ++k) ss += v[k] * v[k];
                 ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
-                if (lane == 0) red[sgid] = ss;
+                if (lane == 0 && active) red[half * 16 + sgl] = ss;
                 sycl::group_barrier(it.get_group());
-                const float tot = red[4 * s] + red[4 * s + 1] + red[4 * s + 2] + red[4 * s + 3];
-                const float sc = 1.0f / sycl::sqrt(tot / (float) D + eps);
-                const float * wr = w + e0;
-                float am = 0.0f;
+                if (active) {
+                    const float tot = red[half * 16 + 4 * s] + red[half * 16 + 4 * s + 1] + red[half * 16 + 4 * s + 2] + red[half * 16 + 4 * s + 3];
+                    const float sc = 1.0f / sycl::sqrt(tot / (float) D + eps);
+                    const float * wr = w + e0;
+                    float am = 0.0f;
 #pragma unroll
-                for (int k = 0; k < 32; ++k) {
-                    v[k] = v[k] * sc * wr[k];
-                    am = sycl::fmax(am, sycl::fabs(v[k]));
+                    for (int k = 0; k < 8; ++k) {
+                        const sycl::float4 ww = *(const sycl::float4 *) (wr + 4 * k);
+                        v[4 * k] = v[4 * k] * sc * ww[0];
+                        v[4 * k + 1] = v[4 * k + 1] * sc * ww[1];
+                        v[4 * k + 2] = v[4 * k + 2] * sc * ww[2];
+                        v[4 * k + 3] = v[4 * k + 3] * sc * ww[3];
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 1]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 2]));
+                        am = sycl::fmax(am, sycl::fabs(v[4 * k + 3]));
+                    }
+                    if (writer) {
+                        float * xo = xn + (size_t) t * HD + e0;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) *(sycl::float4 *) (xo + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+                    }
+                    const float dd = am / 127.0f, id = dd > 0.0f ? 1.0f / dd : 0.0f;
+                    sycl::vec<int8_t, 16> q0, q1;
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        q0[k] = (int8_t) sycl::round(v[k] * id);
+                        q1[k] = (int8_t) sycl::round(v[16 + k] * id);
+                    }
+                    *(sycl::vec<int8_t, 16> *) &xq8[(size_t) t * (HD / 16) + 2 * lt] = q0;
+                    *(sycl::vec<int8_t, 16> *) &xq8[(size_t) t * (HD / 16) + 2 * lt + 1] = q1;
+                    xdl[t * NBK + lt] = dd;
                 }
-                if (writer) {
-                    float * xo = xn + (size_t) t * HD + e0;
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) *(sycl::float4 *) (xo + 4 * k) = sycl::float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
-                }
-                const float dd = am / 127.0f, id = dd > 0.0f ? 1.0f / dd : 0.0f;
-                int8_t * qd = &xq8[(size_t) t * HD + e0];
-#pragma unroll
-                for (int k = 0; k < 32; ++k) qd[k] = (int8_t) sycl::round(v[k] * id);
-                xdl[t * NBK + l] = dd;
-                sycl::group_barrier(it.get_group());  // red is reused by the next token
+                sycl::group_barrier(it.get_group());  // red reused by next pair / xq8 read by GEMV
             }
             const int rl = sgid / KS, ks = sgid % KS, r0 = g * RPG + rl * NR;
             float acc[NR][NT] = {};
@@ -5406,13 +5434,15 @@ void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
                         if (NT == 1 || t < T) {
-                            const int8_t * xp = &xq8[(size_t) t * HD + 32 * ib];
-                            const sycl::int4 x0 = *(const sycl::int4 *) xp, x1 = *(const sycl::int4 *) (xp + 16);
+                            const sycl::int4 x0 = xq8[(size_t) t * (HD / 16) + 2 * ib];
+                            const sycl::int4 x1 = xq8[(size_t) t * (HD / 16) + 2 * ib + 1];
                             const float xdb = xdl[t * NBK + ib];
 #pragma unroll
                             for (int j = 0; j < NR; ++j) {
                                 int32_t i0 = 0, i1 = 0;
+#pragma unroll
                                 for (int k = 0; k < 4; ++k) i0 = dp4a(b[j].w[k], x0[k], i0);
+#pragma unroll
                                 for (int k = 0; k < 4; ++k) i1 = dp4a(b[j].w[4 + k], x1[k], i1);
                                 acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1);
                             }
@@ -5543,19 +5573,28 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     const int row = c * D + i;
-                    const sycl::vec<int8_t, 16> wv = *(const sycl::vec<int8_t, 16> *) (wp + (size_t) row * RK + lane * 16);
+                    const sycl::int4 w4 = *(const sycl::int4 *) (wp + (size_t) row * RK + lane * 16);
                     const float sc = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
                     float dt[NT] = {};
 #pragma unroll
-                    for (int k = 0; k < 16; ++k) {
-                        const float wk = (float) wv[k];
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t u = (uint32_t) w4[k];
+                        const float w0 = (float) (int8_t) u;
+                        const float w1 = (float) (int8_t) (u >> 8);
+                        const float w2 = (float) (int8_t) (u >> 16);
+                        const float w3 = (float) (int8_t) (u >> 24);
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
+                        for (int t = 0; t < NT; ++t) {
+                            dt[t] += w0 * xv[t][4 * k];
+                            dt[t] += w1 * xv[t][4 * k + 1];
+                            dt[t] += w2 * xv[t][4 * k + 2];
+                            dt[t] += w3 * xv[t][4 * k + 3];
+                        }
                     }
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
                         const float gt = sycl::reduce_over_group(sg, dt[t] * sc, sycl::plus<float>());
-                        if (NT == 1 || t < T) {
+                        if (lane == 0 && (NT == 1 || t < T)) {
                             const float term = xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
                             if (c < 2) mix0[t] += term;
                             else mix1[t] += term;
