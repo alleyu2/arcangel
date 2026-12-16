@@ -609,6 +609,7 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             }
             for (int r = r0; r < r0 + RC; ++r) {
                 float gv[4] = {}, uv[4] = {};
+                // rows2 only knows Q4_KE / Q5_KE; anything else (Q6_KE, Q8_0E) goes through row_dot
                 if (old_ || (L.gfmt != Q4_KE && L.gfmt != Q5_KE)) {
                     row_dot(L.gfmt, g, FF, D, r, nt, xk, gv);
                     row_dot(L.gfmt, u, FF, D, r, nt, xk, uv);
