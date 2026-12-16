@@ -18,8 +18,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 - **Inkling expert offloading with UD-Q2_K_XL: the CPU computes the offloaded experts.** The CPU kernels read none of
   UD-Q2_K_XL's expert formats, so every offloaded layer was read by the GPU over PCIe on every token, without the
-  hot-expert cache. They now read Q2_0, IQ2_S, IQ2_XXS, IQ2_XS and IQ1_S too: on a B580 with `INK_OFFLOAD=once`, 40-44
-  tok/s on new code (19-20 with layers 0-7 over PCIe), 58 on a file rewrite (31), prompts at 1,550 tok/s (460).
+  hot-expert cache. They now read Q2_0, IQ2_S, IQ2_XXS, IQ2_XS and IQ1_S too, decoded in AVX2 registers: on an Arc
+  Pro B50 with `INK_OFFLOAD=once` and a B580-sized expert cache, 67-73 tok/s on new code (32-38 over PCIe), 98 on a
+  file rewrite (64-65), 57-62 on short answers (35-36).
   Offloaded layers the CPU still cannot compute are named in the log. `test-cpu-experts` checks the CPU's output
   against the weights decoded from the file. Note: UD-Q2_K_XL can fail `bench/longctx.py multi` (60k tokens), with
   or without offloading and on either card: at greedy decoding its reasoning can turn to reciting the filler and
