@@ -969,7 +969,7 @@ elif [ $family = qwen4 ]; then
   python3 - "$quant" "$ctx" "$kv" <<'PY' || true
 import sys
 quant, ctx, bits = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-w, slot = {"Q2_K_XL": (2.32, 0.0514), "Q4_K_XL": (2.64, 0.0799), "Q5_K_XL": (3.15, 0.0928)}[quant]
+w, slot = {"Q2_K_XL": (2.32, 0.0514), "Q4_K_XL": (2.64, 0.0799), "Q5_K_XL": (3.15, 0.0928)}.get(quant, (2.64, 0.0799))  # unknown quants (a custom --model): Q4's numbers
 kv = ctx * (13.9e3 if bits == 8 else 8.0e3) / 2**30
 print(f"  in VRAM: weights {w:.1f} GiB, {bits}-bit K/V cache {kv:.1f} GiB, buffers and margin ~1 GiB; the rest holds the hot-expert")
 print(f"  cache ({slot * 1024:.0f} MB a slot; the server log's 'hot-expert cache N of 256' line shows how many fit)")
