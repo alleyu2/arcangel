@@ -1,5 +1,6 @@
 // Qwen4-35B-A3B: model loading and a straightforward engine (correctness first). docs/qwen4.md.
 #include "qwen4.h"
+#include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
 #include "qwen4_cpu.h"
 #include "sample.h"
 
@@ -4803,7 +4804,7 @@ template <uint32_t F>
 void k_fmv(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     const size_t groups = ((size_t) S.total + 15) / 16;
     const int nb = cols / 32;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
         if (r >= S.total) return;
@@ -4836,7 +4837,7 @@ template <uint32_t F, int NR, int U>
 void k_fmv2(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     const size_t groups = ((size_t) S.total / NR + 15) / 16;
     const int nb = cols / 32;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]) * NR;
         if (r >= S.total) return;
@@ -4896,7 +4897,7 @@ void k_fmv3(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
     constexpr int RPG = 16 / KS;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
     const int nb = cols / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(16 * FT, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -4944,7 +4945,7 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
     constexpr int RPG = 16 / KS * NR;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
     const int nb = cols / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(KS > 1 ? 16 * NR * NT : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -5088,7 +5089,7 @@ void fmv(sycl::queue & q, uint32_t kt, const FSegs & S, int cols, int T, const i
 template <uint32_t F>
 void k_fmvf(sycl::queue & q, const FSegs S, int cols, int T, const float * x, int ldx) {
     const size_t groups = ((size_t) S.total + 15) / 16;
-    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         int r = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
         if (r >= S.total) return;
@@ -5139,7 +5140,7 @@ template <uint32_t F, int NT, int KS>
 void k_fmvf2(sycl::queue & q, const FSegs S, int cols, int T, const float * x, int ldx) {
     constexpr int RPG = 16 / KS;
     const size_t groups = ((size_t) S.total + RPG - 1) / RPG;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> part(KS > 1 ? 16 * NT : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
@@ -5279,7 +5280,7 @@ namespace {
 void k_hcpre(sycl::queue & q, int T, float * res, const float * out, const float * inj, int inj_stride, const float * w,
              float * xn, int8_t * xq, float * xd, float * xs, float eps) {
     constexpr int D = 2048, HD = 8192;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5337,7 +5338,7 @@ void k_hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float
     if (down.ktype != q::Q8_0R || down.ne[0] != HD || rows % NR) throw std::runtime_error("qwen4 fused: hc down format");
     const uint8_t * wp = down.p, * wa = down.aux;
     const size_t rb = down.row_bytes, arb = down.arb;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<int8_t, 1> xq8(NT * HD, cgh);
         sycl::local_accessor<float, 1> xdl(NT * NBK, cgh), red(16, cgh), part(16 * NR * NT, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -5455,7 +5456,7 @@ void k_hcupmix(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt
     const uint8_t * wa = up.aux;
     const size_t arb = up.arb;
     if (up.ktype != q::Q8_0R || up.ne[0] != RK) throw std::runtime_error("qwen4 fused: hc up format");
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> sx(FT * RK, cgh), smix(FT * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5520,7 +5521,7 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
     const uint8_t * wa = up.aux;
     const size_t arb = up.arb;
     if (up.ktype != q::Q8_0R || up.ne[0] != RK) throw std::runtime_error("qwen4 fused: hc up format");
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> sx(NT * RK, cgh), part(NT * 128, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5609,7 +5610,7 @@ namespace {
 void k_dconv(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, float * csave, const float * cw, float * cv,
              const float * ba, const float * dt, const float * A, float * gb, float eps) {
     constexpr int CH = 8192, H = 3, KD = 2048, NV = 32;
-    q.parallel_for(sycl::nd_range<1>(65 * 128, 128), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>(65 * 128, 128), [=](sycl::nd_item<1> it) {
         const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0);
         if (gi == 64) {
             if (l < NV)
@@ -5649,7 +5650,7 @@ void k_drec(sycl::queue & q, int T, const float * cv, const float * gb, float * 
             int QW, int8_t * fq, float * fd, float * fs, float eps) {
     constexpr int CH = 8192, KD = 2048, S = 128, NV = 32, NK = 16, VD = 4096;
     const float scale = 1.0f / sycl::sqrt((float) S);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> ys(S, cgh), red(2 * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) NV * 4 * S, 4 * S), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5729,7 +5730,7 @@ void k_drec2(sycl::queue & q, int T, const float * qkvz, int QW, float * hist, f
              const float * A, float * st, float * ssave, const float * nw, int8_t * fq, float * fd, float * fs, float eps) {
     constexpr int CH = 8192, KD = 2048, S = 128, NV = 32, NK = 16, VD = 4096, H = 3;
     const float scale = 1.0f / sycl::sqrt((float) S);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> cvs(FT * 4 * S, cgh), gbs(FT * 4, cgh), ys(2 * S, cgh), red(2 * 64, cgh), nred(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) NK * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -5863,7 +5864,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
              uint8_t * kc, uint8_t * vc, int bits, const float * kraw_new, float * kring, int kring_n, float base, int rd, float eps) {
     constexpr int NH = 16, NKV = 2, HD = 256, ID = 128;
     const size_t rb = kv_rb(bits);
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
     sycl::local_accessor<float, 1> tmp(HD, cgh);
     cgh.parallel_for(sycl::nd_range<1>((size_t) T * (NH + NKV + 1) * HD, HD), [=](sycl::nd_item<1> it) {
         const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0), t = gi / (NH + NKV + 1), hh = gi % (NH + NKV + 1);
@@ -5902,7 +5903,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
 void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int kring_n, const float * kn, float * kpl, float base, int rd,
             float eps) {
     constexpr int ID = 128, P = 4;
-    q.parallel_for(sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0), p = posd[0] + t;
         if (p % P != P - 1) return;  // uniform over the work-group
         const int b = p / P;
@@ -5948,7 +5949,7 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
     constexpr int NKV = 2, G = 8, NH = 16;
     const size_t rb = kv_rb(bits);
     const float scale = 1.0f / 16.0f;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh), hm(G, cgh), hl(G, cgh), hc(G, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6038,7 +6039,7 @@ void k_fattn(sycl::queue & q, int T, const int * posd, const float * qf, const s
              const int32_t * seln, int LM, float * part) {
     constexpr int NKV = 2, G = 8, NH = 16;
     const float scale = 1.0f / 16.0f;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6118,7 +6119,7 @@ void k_fattn(sycl::queue & q, int T, const int * posd, const float * qf, const s
 void k_fattcomb(sycl::queue & q, int T, const int * posd, const float * qf, const int32_t * sel, const int32_t * seln, int LM,
                 const float * part, int8_t * aq, float * ad, float * as) {
     constexpr int NKV = 2, G = 8, NH = 16, VD = 4096;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NH * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -6184,7 +6185,7 @@ struct ExpPtrs {
 void k_ftopk(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wts, const uint8_t ** pg, const uint8_t ** pu,
              const uint8_t ** pd, float * sgate, const ExpPtrs E) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NE, NE), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
@@ -6241,7 +6242,7 @@ void k_ftopk(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wt
 // developer aid: the top 12 of each token's router logits
 void k_top12(sycl::queue & q, int T, const float * lg, int32_t * ids) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NE, NE), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
@@ -6300,7 +6301,7 @@ constexpr int CPUJ_INTS = 1 + CPUJ_MAX + CPUJ_MAX * FT;
 void k_ftopk2(sycl::queue & q, int T, const float * lg, int32_t * ids, float * wts, const uint8_t ** pg, const uint8_t ** pu,
               const uint8_t ** pd, float * sgate, const DCache C) {
     constexpr int NE = 256;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> p(NE, cgh), scs(NE, cgh);
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh);
         cgh.parallel_for(sycl::nd_range<1>(NE, NE), [=](sycl::nd_item<1> it) {
@@ -6762,7 +6763,7 @@ void k_fgu4(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = T * nrb, ndc = T * NUF * NDC;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(CBX ? cbx_words<F>() : cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + nsh + ndc) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -6852,7 +6853,7 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = nrb, ndc = T * NUF * NDC;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(NT * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + nsh + ndc) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -6967,7 +6968,7 @@ void k_fdown5(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
               const float * sgate, float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) D / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const Cb cb = stage_cb<FD>(it, &gcb[0]);
@@ -7012,7 +7013,7 @@ void k_fgu(sycl::queue & q, int P, int per_tok, int FF, int D, const uint8_t * c
            const Wt wg, const Wt wu, const int8_t * xq, const float * xd, const float * xs, int8_t * aq, float * ad, float * as) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) P * nrb * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7072,7 +7073,7 @@ void k_fdown(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd, 
              float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(CBX ? cbx_words<FD>() : cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             Cb cb{nullptr, nullptr};
@@ -7109,7 +7110,7 @@ void k_fgu2(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             float * sd, float * ss) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + T * nrb) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7196,7 +7197,7 @@ void k_fdown2(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
               float * out) {
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / (16 * NR) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const Cb cb = stage_cb<FD>(it, &gcb[0]);
@@ -7262,7 +7263,7 @@ void k_fgu3(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             float * sd, float * ss) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> sa(64, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + T * nrb) * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7342,7 +7343,7 @@ void k_fdown3(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
     constexpr int NE = NUF + 1, WGS = 2 * NE * 16;
     const int nb = FF / 32;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
         sycl::local_accessor<float, 1> part(2 * NE, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * D / 2 * WGS, WGS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -7389,7 +7390,7 @@ void k_fdown3(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
 
 // greedy: the argmax of each token's logits
 void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out) {
-    q.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
+    sycl::ext::oneapi::experimental::nd_launch(q, sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0);
         const float * v = lg + (size_t) t * V;
         float bv = -INFINITY;
@@ -7417,7 +7418,7 @@ namespace {
 void k_fple(sycl::queue & q, int T, const float * key, const float * val, float * res, const float * nk, const float * nq, const float * nc,
             const uint8_t * cw, uint32_t cwt, float * hist, float * psave, float * nrm, float eps) {
     constexpr int D = 2048, HD = 8192, K = 4, DIL = 3, HIST = 9;
-    q.submit([&](sycl::handler & cgh) {
+    sycl::ext::oneapi::experimental::submit(q, [&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> red(3 * 64, cgh);
         cgh.parallel_for(sycl::nd_range<1>(1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
@@ -7799,7 +7800,7 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
         cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
         const float * cy = cy_host_;
         float * o = f_out_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+        sycl::ext::oneapi::experimental::parallel_for(q_, sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
     }
     if (cprof) {
         const auto c2 = std::chrono::steady_clock::now();
@@ -8067,7 +8068,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         const q::BlockShape bs = q::shape(et);
         if (!bs.elems) throw std::runtime_error("qwen4: embedding format");
         float * r = f_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
+        sycl::ext::oneapi::experimental::parallel_for(q_, sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
             const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
             const uint8_t * row = ep + (size_t) dt[tt] * erb;
             float v[32];
