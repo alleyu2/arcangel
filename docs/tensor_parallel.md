@@ -124,8 +124,10 @@ B70s it then ran clean: ~118-132 tok/s with speculative decoding at short contex
    KL, as every engine change is checked), plus a long-prompt needle test. `test-tp` runs one script (prompt,
    greedy steps, verify of 2/4/8/12 with commit, snapshot restore, sampled steps) on the single-card engine and on
    the split one and compares every logit row. The single-card engine is not bit-reproducible (float atomics in
-   attention and the experts): against itself it measured max KL 2.5e-2 over that script (`TP_SELF=1`), so the
-   split must stay within that, with the same top-1 everywhere.
+   attention and the experts): against itself it measured max KL 2.5e-2 over that script (`TP_SELF=1`) with a
+   1,500-token prompt and 7.6e-2 with 4,096 tokens, so the split must stay within 1e-1. Both engines decode the
+   single-card engine's tokens, and a different top-1 is accepted as a near tie when the two tokens are within 0.1
+   logits on both (a tie that flips the other way on the other card is not an error).
 2. Unit test of the weight slicing: a sliced matrix-vector product summed over the halves equals the unsliced
    one for every weight format the model files use (`tests/format_test.sh` style, on GGUF retypes).
 3. Two-card speed and stability: by a tester with two cards, reported in an issue before the README calls it
