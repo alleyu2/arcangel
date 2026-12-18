@@ -43,6 +43,12 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   never answer. Which runs fall into it is decided by near ties (top-two gaps under 0.1 logits) and small run-to-run
   differences; it is the model's behaviour, not a wrong result (replaying a failing run's tokens through plain
   decoding differs only at near ties, and a B50 without offload recites the same way once on that path).
+- **Qwen4 UD-Q2_K_XL: the CPU computes the hot-expert cache's misses.** Its gate and up experts are IQ3_XXS, which
+  the CPU kernels did not read, so every expert missing from the VRAM cache was read by the GPU over PCIe. The CPU
+  now reads IQ3_XXS too (IQ3_S and IQ4_XS down were added in #18). When the CPU still does not compute the misses
+  (other formats, `Q4_NO_CPU`, a CPU without AVX2 / FMA / F16C) the start-up log says why. `test-qwen4-cpu` checks
+  the CPU kernels against the file's weights. Arc Pro B50, 256k context, 8-bit K/V (165 of 256 experts cached): 500
+  tokens after an 80k-90k prompt at 67-71 tok/s, against 65-70 with the misses read over PCIe.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
