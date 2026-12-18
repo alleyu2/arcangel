@@ -16,6 +16,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Docker / installer: `tokenizers` pinned below 1.0.** tokenizers 1.0 dropped `Tokenizer.token_to_id`, which the
+  server uses (Qwen4's stop token, the tool-call parser), so a freshly built image or install crashed at start-up
+  (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`).
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
