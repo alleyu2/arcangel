@@ -24,6 +24,14 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   request stalled for good with both cards idle and nothing in the log. It struck within a few to ~30 requests on a
   B580 + Arc Pro B50 pair (cards of different speed wait on each other more often). Qwen4's two-card mode shares the
   code.
+- **Tensor parallel: uneven expert splits (Inkling).** When half of the experts does not leave a card room for its
+  engine (two different cards, or one that also drives the desktop), more of them go to the other card, in steps of
+  64 of the 1152-wide expert layer, as few as are needed. `ARCANGEL_TP_SPLIT=n` sets the first card's width by hand.
+  The log line shows the split (`expert width 640 + 512`). Inkling UD-Q4_K_XL now runs on a B580 (with the desktop
+  on it) + Arc Pro B50 at 96k context: 704 + 448, 95-102 tok/s on code, 181 on a file rewrite.
+- **Tensor parallel: the drafter's VRAM reserve only on the lead card.** The room the server keeps free for DFlash2
+  while the engine sizes itself was also kept on the second card, where the drafter never runs (420 MiB). That was
+  the difference for Inkling UD-Q4_K_XL at 32k context on a B580 (with the desktop on it) + Arc Pro B50.
 - **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
   default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
   `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500

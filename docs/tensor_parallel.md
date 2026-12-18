@@ -49,6 +49,13 @@ the matrix-vector paths. The uneven expert split (512 / 640) costs card 1 about 
 per token; an even 576 / 576 split is used instead when every down tensor's block size divides 576 (checked per
 file at load; likely for UD-Q2_K_XL, whose downs are Q2_0 / NVFP4 / MXFP4, to be confirmed in step 1).
 
+Uneven splits (2026-12-15): a shard's expert width can be any multiple of the split unit (64, or a larger expert-down
+block), `Shard::ff0` / `ff_n`. The sum after exchange 2 does not care how the width is divided. `TpEngine` keeps the
+even split unless a mixed pair leaves one card without room for its engine (an estimate from the context and K/V
+bits, plus the margin and 0.5 GiB of slack, and the drafter's reserve on shard 0). Then it moves one unit at a time
+to the card with more room, as few as make both fit. `ARCANGEL_TP_SPLIT=n` sets shard 0's width.
+Checked by `test-shard` (an uneven split's parts put back together are the original bytes) and `test-tp`.
+
 ## Exchanges
 
 Each shard copies its partial sum to where the other reads it: the other card's memory when the two cards have
