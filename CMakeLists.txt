@@ -128,6 +128,8 @@ target_link_libraries(bench-qwen4 PRIVATE inkcore)
 
 add_executable(test-qwen4 tests/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE inkcore)
+add_executable(test-qwen4-cpu tests/test_qwen4_cpu.cpp)
+target_link_libraries(test-qwen4-cpu PRIVATE inkcore)
 
 add_executable(test-tp tests/test_tp.cpp)
 target_link_libraries(test-tp PRIVATE inkcore)
