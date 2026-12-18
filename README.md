@@ -134,7 +134,7 @@ and 2); the Q2 column 2026-12-05 with the earlier depth script.
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).
-UD-Q3_K_XL is not an installer recipe yet, but the CPU computes its misses too (`IQ3_S` / `IQ4_XS` kernels): on one
+UD-Q3_K_XL is not an installer recipe yet; with `Q4_CPU_IQ=1` the CPU computes its misses too (`IQ3_S` / `IQ4_XS`): on one
 B580 with 32 GB single-channel DDR5 (Core Ultra 5 250K Plus, 96k context, 8-bit K/V, 104 of 256 experts cached, ~20 GB
 RAM used) 65 tok/s short answer, 73 new code, 81 file rewrite, against 57 / 63 for Q4 on the same machine.
 

@@ -7837,6 +7837,14 @@ void Engine::fused_alloc() {
         for (int il = 0; il < nld_ && cpu_ok; ++il)
             cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
                      CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
+        // the IQ formats (UD-Q2_K_XL, UD-Q3_K_XL) only with Q4_CPU_IQ=1: on a B580 + 6-core Ryzen 5 5600X (Q2, 96k, ~115
+        // slots) the CPU path decoded 2-7% slower without drafting (new code 82 vs 85 tok/s, short answer 71 vs 78) and
+        // about even with copy + MTP drafting; a CPU with more cores may gain (Arc Pro B50 + Ryzen 9 3900X, 256k: +4%)
+        bool iq = false;
+        for (int il = 0; il < nld_; ++il)
+            for (uint32_t t : {m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype}) iq |= t == IQ3_XXSR || t == IQ3_SR || t == IQ4_XSR;
+        const bool iq_off = cpu_ok && iq && !getenv("Q4_CPU_IQ");
+        if (iq_off) cpu_ok = false;
         if (cpu_ok) {
             cpu_ = std::make_shared<CpuMoe>(tp_.cpu_threads);
             cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
@@ -7860,6 +7868,8 @@ void Engine::fused_alloc() {
             std::string why;
             if (getenv("Q4_NO_CPU")) {
                 why = "Q4_NO_CPU is set";
+            } else if (iq_off) {
+                why = "IQ expert formats, off by default (Q4_CPU_IQ=1 computes them on the CPU, which may help with many cores)";
             } else if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
                 why = "this CPU lacks AVX2 / FMA / F16C";
             } else {
