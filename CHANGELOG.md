@@ -14,7 +14,9 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
-## Unreleased (nightly)
+## v1.3.0
+
+Released 2026-12-18.
 
 - **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
   block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block
