@@ -25,7 +25,7 @@
 **Free, open source, and fully local.** ArcAngel runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), strong coding models, on Intel Xe2 GPUs: the Arc B570 and
-B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
+B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. Discrete Battlemage cards also support the [Mistral 5 Nano](#mistral-5-nano) text preview. ArcAngel serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
 - **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~118 with
@@ -43,17 +43,15 @@ git clone https://github.com/itstxl/arcangel && cd arcangel
 ./install.sh
 ```
 
-It detects your card, asks which model (Inkling 2 Mini or Qwen4-35B-A3B) and which setup you want, shows a plan, and
-after one confirmation installs the GPU runtime if needed, downloads the right model, builds the engine for your card
-and starts the `arcangel` service. Then pick the model in opencode (**Inkling 2 Mini (ArcAngel)** or
-**Qwen4-35B-A3B (ArcAngel)**).
+It detects your card and asks which model and setup you want. After confirmation it installs the GPU runtime if needed,
+downloads the model, builds the engine for your card and starts the `arcangel` service. Then select the model in opencode.
 
 Options, Omarchy bar widget and requirements: [docs/install.md](docs/install.md). Containers:
 [docs/docker.md](docs/docker.md) (`ghcr.io/itstxl/arcangel`).
 
 ## Models
 
-One install per model: `./install.sh` asks which (`--model inkling` / `--model qwen4` choose directly). Each card
+One install per model: `./install.sh` asks which (`--model inkling`, `--model qwen4`, or `--model mistral5` choose directly). Each card
 has its own recipes (quantization, context, K/V cache); the installer picks them for the detected card. Numbers below:
 Arc B580 (12 GB), the default recipe, through the server, measured 2026-12-04 (v1.2). Short answer, new code and
 file rewrite: [bench/requests](bench/requests) at temperature 0; new code after source files as context: 500 tokens
@@ -153,6 +151,24 @@ each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt re
 
 </details>
 
+
+### Mistral 5 Nano
+
+**by Mistral AI** · `./install.sh --model mistral5` · API model `mistral-5-nano`
+
+The 95B-parameter text preview activates about 7B parameters per token. ArcAngel caches experts in GPU and system memory and reads the rest from SSD. B570 and B580 offer IQ2_XXS for speed or Hybrid 179 for quality. Hybrid 179 keeps the 179 most frequently routed experts per layer at Q4 precision, uses IQ2_XXS for the rest and enables CPU offload by default.
+
+**Arc B580 (12 GB) with 31 GiB of system RAM** · Measured in tokens per second.
+
+| Recipe | Model files | Prefill (1,024 tokens) | Fresh decode | Warm decode |
+| --- | ---: | ---: | ---: | ---: |
+| IQ2_XXS (`--setup nano-xxs`) | 27.0 GiB | 211 | 44.9 | 50.3 |
+| Hybrid 179 (`--setup nano-hybrid`) | 76.7 GiB | 120.7 | 16.8 | — |
+
+Fresh decode used a new short prompt and 256 generated tokens. The hybrid row used 8K context capacity and automatic cache sizing. In a separate short-prompt test at the B580 default **96K capacity**, with a fixed 16 GiB expert RAM cache, MXFP4 CPU offload raised hybrid decode from 12.9 to 14.0 tok/s. Full-length 96K prompts remain untested.
+
+The Pro cards offer full Q4 alongside IQ2_XXS. B60 and B70 default to Q4. Only the B580 has been benchmarked. Run `./install.sh --model mistral5 --list-cards` for card defaults, or see the [setup guide](docs/mistral5.md) and [benchmark notes](PERF.md).
+
 ## Usage
 
 ```sh
@@ -160,7 +176,7 @@ systemctl --user start arcangel     # or in the foreground: server/run.sh
 journalctl --user -u arcangel -f    # logs
 ```
 
-The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, or `qwen4-35b-a3b`; localhost only). Settings, conversation
+The API is at `http://127.0.0.1:8082/v1` (model `inkling-2-mini`, `qwen4-35b-a3b`, or `mistral-5-nano`; localhost only). Settings, conversation
 caching and two cards: [docs/usage.md](docs/usage.md).
 
 ## How it works

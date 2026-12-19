@@ -16,7 +16,18 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## v1.3.0
 
-Released 2026-12-18.
+Release candidate on nightly.
+
+- **Mistral 5 Nano text preview.** Run `./install.sh --model mistral5` on a discrete Arc B570, B580,
+  Pro B50, B60 or B70. The installer downloads missing weights and configures the OpenAI-compatible
+  model `mistral-5-nano`. Experts are cached in VRAM and system RAM, with SSD reads for cache misses.
+- **Two Nano recipes on the B580.** IQ2_XXS (`nano-xxs`, 27 GiB) reached 211 tok/s on a 1,024-token
+  prompt and 44.9 tok/s generating from a fresh short prompt, or 50.3 tok/s warm. Hybrid 179
+  (`nano-hybrid`, 76.7 GiB) uses Q4 for the 179 most frequently routed experts per layer and IQ2_XXS
+  for the rest. CPU offload is enabled by default. With 96K context capacity and a 16 GiB expert RAM
+  cache it raised short-prompt decode from 12.9 to 14.0 tok/s. Full-length 96K prompts remain untested.
+  The Pro recipes offer full Q4. Only the B580 has been benchmarked for Nano.
+  See the [Nano guide](https://github.com/itstxl/arcangel/blob/nightly/docs/mistral5.md).
 
 - **Qwen4: a restored snapshot keeps the indexer's keys of the unfinished block.** The indexer pools each 4-token
   block's raw keys when the block completes, from a ring that holds about one prompt chunk. A snapshot taken mid-block
