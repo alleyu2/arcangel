@@ -223,6 +223,34 @@ template <typename F> void dispatch(uint32_t type, F && f) {
     }
 }
 
+// n embedding rows (tok[0..n) in device memory; null: the first n rows) of any format dispatch() knows -> out: each
+// row's D values, written `copies` times in a row (the 4 residual streams; 1 for the MTP block). The table keeps the
+// file's layout, not a repacked one (Model::Model).
+void embed_rows(sycl::queue & q, const Wt & E, const int32_t * tok, int n, int D, int copies, float * out) {
+    const uint8_t * ep = E.p;
+    const size_t erb = E.row_bytes;
+    dispatch(E.type, [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        q.parallel_for(sycl::range<1>((size_t) n * D / 32), [=](sycl::id<1> c) {
+            constexpr q::BlockShape bs = q::shape(T);
+            const int r = (int) (c[0] / (D / 32)), e0 = (int) (c[0] % (D / 32)) * 32;
+            const uint8_t * b = ep + (size_t) (tok ? tok[r] : r) * erb + (size_t) (e0 / bs.elems) * bs.bytes;
+            float v[32];
+            if constexpr (bs.elems == 1) {
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t * p = b + (size_t) j * bs.bytes;
+                    v[j] = T == q::F32 ? sycl::bit_cast<float>(q::rd32(p)) : T == q::F16 ? q::f16(p) : q::bf16(p);
+                }
+            } else {
+                q::decode32(T, b, (e0 % bs.elems) / 32, v);
+            }
+            float * o = out + (size_t) r * copies * D + e0;
+            for (int s = 0; s < copies; ++s)
+                for (int j = 0; j < 32; ++j) o[(size_t) s * D + j] = v[j];
+        });
+    });
+}
+
 // llama.cpp's CPU matmuls round the activations to the weight format's dot type first (Q8_0 for Q8_0 / IQ4_NL weights,
 // Q8_K for the K and IQ formats, bf16 / f16 for those weights); the reference engine does the same so it can be compared
 // value for value (the fast kernels quantize activations to int8 anyway)
@@ -2069,7 +2097,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
-    auto load = [&](const GgufTensor & t0, bool host) {
+    auto load = [&](const GgufTensor & t0, bool host, bool repack_ok = true) {
         Ranges rows, cols;
         plan(t0.name, rows, cols);
         std::vector<uint8_t> sbuf;
@@ -2078,7 +2106,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             if (!keep_pages) f.release(t0.data, t0.n_bytes);
         };
         Wt w;
-        if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
+        if (!host && repack && repack_ok && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
             const size_t lb = rows * nsb * 128, hb = rows * nsb * 64, mb = rows * nsb * 18;
@@ -2109,7 +2137,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             w.arb2 = nsb * 18;
             return w;
         }
-        if (!host && repack && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+        if (!host && repack && repack_ok && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
             uint64_t tot = 0;
             const W k = load_weight(q_, &t, t.name, tot, allocs_, true);
             rel();
@@ -2178,7 +2206,12 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     };
     auto dev = [&](const std::string & n) { return load(need(f, n), false); };
     auto opt = [&](const std::string & n) { const GgufTensor * t = f.tensor(n); return t ? load(*t, false) : Wt{}; };
-    tok_embd = dev("token_embd.weight");
+    {
+        // read a row at a time by its file format (embed_rows), never by a matrix kernel: keep the file's layout
+        const GgufTensor & t = need(f, "token_embd.weight");
+        tok_embd = load(t, false, false);
+        dispatch(t.type, [](auto) {});  // a format without a row reader fails here, not at the first prompt
+    }
     output = dev("output.weight");
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
@@ -3157,21 +3190,11 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
         return logits_host_;
     }
     const int D = h.n_embd, HD = h.hc * D;
-    // embedding row (IQ4_NL) -> the 4 streams
+    // embedding row -> the 4 streams
     {
-        const Wt & E = m_.tok_embd;
-        const uint8_t * row = E.p + (size_t) tok * E.row_bytes;
-        float * r = res_;
-        const uint32_t et = E.type;
-        q_.parallel_for(sycl::range<1>(D / 32), [=](sycl::id<1> c) {
-            float v[32];
-            const q::BlockShape bs = q::shape(et);
-            const int e0 = (int) c[0] * 32;
-            if (et == q::IQ4_NL) q::decode32(q::IQ4_NL, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            else q::decode32(et, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[s * D + e0 + j] = v[j];
-        });
+        Wt row = m_.tok_embd;
+        row.p += (size_t) tok * row.row_bytes;
+        embed_rows(q_, row, nullptr, 1, D, 4, res_);
     }
     emit("hc_init", -1, res_, HD);
     // Q4_PROF: time per phase (waits at each phase boundary), printed every 16 steps
@@ -3330,19 +3353,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
     {
         int32_t * dt = b_ids_;
         q_.memcpy(dt, toks, (size_t) T * sizeof(int32_t));
-        const Wt & E = m_.tok_embd;
-        const uint8_t * ep = E.p;
-        const size_t erb = E.row_bytes;
-        float * r = b_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
-            const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-            float v[32];
-            const uint8_t * row = ep + (size_t) dt[tt] * erb;
-            q::decode32(q::IQ4_NL, row + (e0 / 32) * 18, 0, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
-        });
-        if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
+        embed_rows(q_, m_.tok_embd, dt, T, D, 4, b_res_);
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -3435,13 +3446,8 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     // e = rmsnorm(embedding) * enorm, h = per-stream rmsnorm(h) * hnorm, x_s = eh_proj . [e ; h_s]
     int32_t * dt = b_ids_;
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
-    const uint8_t * ep = m_.tok_embd.p;
-    const size_t erb = m_.tok_embd.row_bytes;
     float * e = b_mixed_;
-    q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
-        const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-        q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
-    });
+    embed_rows(q_, m_.tok_embd, dt, R, D, 1, e);
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
     rms(q_, hin, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
@@ -8660,19 +8666,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
     MK("upload");
     // embedding -> the 4 streams
-    {
-        const int32_t * dt = f_tok_;
-        const uint8_t * ep = m_.tok_embd.p;
-        const size_t erb = m_.tok_embd.row_bytes;
-        float * r = f_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
-            const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-            float v[32];
-            q::decode32(q::IQ4_NL, ep + (size_t) dt[tt] * erb + (e0 / 32) * 18, 0, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
-        });
-    }
+    embed_rows(q_, m_.tok_embd, f_tok_, T, D, 4, f_res_);
     int8_t * xq = f_q_;
     float * xd = f_qd_, * xs = f_qs_;
     const float * add_out = nullptr, * add_inj = nullptr;  // the previous block's output to combine into the residual
@@ -8694,6 +8688,11 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         }
         hcupmix(q_, T, lo, 264, up, f_xn_, f_mixed_, xq, xd, xs);
         MK("hc upmix");
+    };
+    // matrices of one format on the mixer's output: its int8 copy, or the floats for F32 / F16 / BF16 weights
+    auto mix_mv = [&](uint32_t kt, const FSegs & S) {
+        if (kt == q::F32 || kt == q::F16 || kt == q::BF16) fmvf(q_, kt, S, D, T, f_mixed_, D);
+        else fmv(q_, kt, S, D, T, xq, xd, xs);
     };
     static const bool nodefer = getenv("Q4_KPROF") || getenv("Q4_ROUTE_LOG") || getenv("Q4_PRED_LOG") || getenv("Q4_IDXPROF");
     // the deferred handoff (developer aids that wait inside the pass: off; tensor parallel: the exchange after the MoE
@@ -8760,9 +8759,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 2 * h.ssm_heads);
-                fmv(q_, L.qkv_gate.ktype, s1, D, T, xq, xd, xs);
+                mix_mv(L.qkv_gate.ktype, s1);
                 MK("dn qkvz");
-                fmv(q_, L.beta_alpha.ktype, s2, D, T, xq, xd, xs);
+                mix_mv(L.beta_alpha.ktype, s2);  // BF16 in some community quants
                 MK("dn ba");
             }
             static const bool rec2 = getenv("Q4_DREC2") != nullptr;  // fused conv + recurrence: measured slower (16 work-groups)
@@ -8784,10 +8783,20 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("dn out");
         } else {
             FSegs s1, sk;
-            s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
-            s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
-            s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
-            fmv(q_, L.wq.ktype, s1, D, T, xq, xd, xs);
+            // one launch for neighbours of the same format (some quants keep q at fewer bits than k and v)
+            uint32_t kt = L.wq.ktype;
+            auto add = [&](const Wt & w, float * y, int ldy) {
+                if (w.ktype != kt) {
+                    mix_mv(kt, s1);
+                    s1 = FSegs{};
+                    kt = w.ktype;
+                }
+                s1.add(w, y, ldy);
+            };
+            add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+            add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+            add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+            mix_mv(kt, s1);
             MK("qsa qkv");
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);
