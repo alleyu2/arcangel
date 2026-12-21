@@ -44,6 +44,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Mistral 5 Nano: conversation stashes** too (10 KB a token). Its experts are pinned in most of the RAM, so the default
   budget is at most half of what is left once it has loaded.
 - **A prompt that fails to read no longer breaks the requests after it:** the server goes back to an empty conversation.
+- **Qwen4 reads images.** `--mmproj mmproj-*.gguf` (or `ARCANGEL_MMPROJ`) loads Qwen4's image projector
+  (`qwen3vl_merger`) and `/v1/chat/completions` then takes `image_url` parts with base64 `data:` URLs, several per
+  request. Images are encoded on the CPU and take no VRAM from the expert cache; follow-up turns do not encode them
+  again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50).
 
 ## v1.3.0
 
