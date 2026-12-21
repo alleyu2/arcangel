@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for copy-drafting speculative decoding in server/inkling_server.py (no GPU/.so required)."""
+import os
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -829,3 +831,42 @@ def test_the_bench_order_keeps_every_long_prompt_cached():
             e.read = list(e.tokens)
         if rep >= 2:
             assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}
+
+
+STOP_MAIN = """
+import ctypes, sys, types
+sys.path.insert(0, {server!r})
+import inkling_server as srv
+
+class Server:
+    cache, asleep, engines = None, False, []
+    def __init__(self, args):
+        print("loading", flush=True)
+        if {loading}:
+            ctypes.CDLL(None).sleep(30)  # inside a library call, as while the model loads
+
+srv.Server = Server
+srv.make_handler = lambda *a, **k: None
+sys.argv = ["server", "--model", "m", "--port", "0"]
+srv.main()
+"""
+
+
+@pytest.mark.parametrize("loading", [True, False])
+def test_sigterm_ends_the_server_at_once(loading):
+    """docker stop: while the model loads, and once it serves."""
+    import signal
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ARCANGEL_")}
+    p = subprocess.Popen([sys.executable, "-c", STOP_MAIN.format(server=str(Path(srv.__file__).parent), loading=loading)],
+                         stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        for line in p.stdout:
+            if line.startswith("loading" if loading else "listening"):
+                break
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=5)
+        assert p.returncode == 0 and "shutdown: SIGTERM" in out  # 0, not killed by the signal's default action
+    finally:
+        p.kill()
