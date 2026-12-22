@@ -14,6 +14,11 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
+  the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
+
 ## v1.3.0
 
 Released 2026-12-20.

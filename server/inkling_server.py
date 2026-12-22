@@ -17,6 +17,7 @@ import json
 import os
 import re
 import select
+import signal
 import socket
 import struct
 import tempfile
@@ -1643,6 +1644,35 @@ def make_handler(server, metrics_only=False):
     return Handler
 
 
+def exit_on_sigterm():
+    """SIGTERM (docker stop, systemctl stop) ends the process at once, also while the main thread is inside the library
+    loading the model: Python runs signal handlers only between its own instructions there, so a thread waits for the
+    signal instead. In a container the server is process 1, for which the kernel ignores a signal without a handler.
+    Returns a function that ends this, for a caller that has installed its own handler."""
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    signal.set_wakeup_fd(w, warn_on_full_buffer=False)  # written to as the signal arrives
+
+    def run():
+        while True:
+            b = os.read(r, 1)
+            if not b:
+                os.close(r)
+                return
+            if b[0] == signal.SIGTERM:
+                print("shutdown: SIGTERM, exiting", flush=True)
+                os._exit(0)
+
+    threading.Thread(target=run, name="sigterm", daemon=True).start()
+
+    def release():
+        signal.set_wakeup_fd(-1)
+        os.close(w)
+
+    return release
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -1681,6 +1711,7 @@ def main():
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
+    exit_on_sigterm()
     server = Server(args)
     class Quiet(ThreadingHTTPServer):
         def handle_error(self, request, client_address):
