@@ -34,6 +34,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   conversations; a request goes to the card holding its conversation. The engines share one pinned host copy of the
   experts and one mapping of the n-gram table (C API `ink_open_shared`) where two servers would each pin their own.
   Qwen4 UD-Q2_K_XL on a Pro B50 + B580: 13.6 GiB of host RAM instead of 26.6 GiB for two servers, same speed.
+- **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
+  1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
+  now says when a conversation is stashed, switched back to (with the restore time) or dropped.
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
 
 ## v1.3.0
 
