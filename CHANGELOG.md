@@ -21,6 +21,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the
   engine has a kernel for (it was read as IQ4_NL only: `qwen4: embedding format` at the first prompt), decode takes a
   BF16 `ssm_beta_alpha`, and `attn_q` / `attn_k` / `attn_v` may each have their own format.
+- **Mistral 5 Nano: RAM that fits every expert now holds every expert** (#58). Seraph's automatic budget left 58 of its
+  14,336 experts to the SSD, all in its two layers with larger cold experts. The start-up log says how many are covered.
 
 ## v1.3.0
 

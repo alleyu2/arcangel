@@ -73,6 +73,17 @@ inline std::vector<std::array<size_t, 2>> expert_ram_budgets(const std::vector<E
     return budget;
 }
 
+// RAM that holds every expert: each layer's pools at exactly their size. An equal share a layer would leave the
+// larger layers of a mixed-format file short while the smaller ones cannot use their surplus.
+inline std::vector<std::array<size_t, 2>> expert_ram_all(const std::vector<ExpertSlots> & slots, size_t experts) {
+    std::vector<std::array<size_t, 2>> budget(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const size_t hot = std::min(slots[i].hot, experts);
+        if (slots[i].hot_bytes) budget[i] = {hot * slots[i].hot_bytes, (experts - hot) * slots[i].cold_bytes};
+    }
+    return budget;
+}
+
 // Uniform layers (every expert one size): each layer's RAM budget.
 inline std::vector<size_t> expert_ram_budgets(const std::vector<size_t> & slot_bytes,
                                               const std::vector<std::vector<uint64_t>> & profile,

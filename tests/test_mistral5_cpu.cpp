@@ -34,6 +34,19 @@ int main() {
         if (b[0][0] % 20 || b[0][0] > 40 || b[0][1] % 10 || b[0][1] > 30) return 1;
         if (b[2][0] % 20 || b[2][0] > 20 || b[2][1] % 10 || b[2][1] > 40) return 1;
     }
+    // RAM for every expert covers every slot of every layer (#58: Seraph's two layers with larger cold experts were
+    // left 29 slots short each by an equal share a layer). 28 layers, 179 hot and 333 cold experts each.
+    std::vector<mistral5::ExpertSlots> seraph(29, {3342336, 1622016, 179});
+    seraph[0] = {};  // a dense layer
+    seraph[3].cold_bytes = seraph[4].cold_bytes = 1843200;
+    size_t every = 0;
+    const auto full = mistral5::expert_ram_all(seraph, 512);
+    for (size_t i = 0; i < seraph.size(); ++i) {
+        every += full[i][0] + full[i][1];
+        if (!seraph[i].hot_bytes) { if (full[i][0] || full[i][1]) return 1; continue; }
+        if (full[i][0] / seraph[i].hot_bytes != 179 || full[i][1] / seraph[i].cold_bytes != 333) return 1;
+    }
+    if (every != 32022773760) return 1;  // the file's 30539.296875 MiB of routed experts
     if (!mistral5::cpu_supported(q::IQ2_S, q::IQ3_S)) return 0;
     if (mistral5::cpu_supported(q::MXFP4, q::IQ2_S)) return 1;
     constexpr int latent = 256, hidden = 512;

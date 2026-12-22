@@ -718,6 +718,8 @@ int ExpertCache::gpu_slots() const {
     return slots == 1 << 30 ? 0 : slots;
 }
 
+size_t ExpertCache::host_slots() const { return impl_->hosts[0].owners.size() + impl_->hosts[1].owners.size(); }
+
 size_t ExpertCache::host_bytes() const {
     size_t bytes = 0;
     for (const auto & pool : impl_->hosts) bytes += pool.owners.size() * pool.slot_bytes;

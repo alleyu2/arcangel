@@ -1115,41 +1115,40 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     const size_t free = describe(queue.get_device()).free_bytes;
     const int auto_vram = free > 1024 * mib ? (int) ((free - 1024 * mib) / mib) : 256;
     const size_t vram = (size_t) setting("ARCANGEL_MISTRAL5_GPU_MB", auto_vram, 131072) * mib;
+    // Each layer's expert sizes: all native, or a hybrid's hot experts plus its cold file's.
+    std::vector<ExpertSlots> slots(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto & l = layers[i];
+        if (!l.expert_hidden) continue;
+        const size_t native = (l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes) / l.expert_up.tensor->ne[2];
+        slots[i] = {native, native, (size_t) n_experts};
+        if (l.cold_up.tensor)
+            slots[i] = {native, (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2],
+                        (size_t) hot};
+    }
     // RAM tier: every expert when it fits, leaving 6 GiB of the memory available now to the rest of the system.
+    const auto every = expert_ram_all(slots, (size_t) n_experts);
     size_t all_experts = 0;
-    for (const auto & l : layers)
-        if (l.expert_hidden) {
-            const size_t native = l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes;
-            if (!l.cold_up.tensor) all_experts += native;
-            else all_experts += native / l.expert_up.tensor->ne[2] * hot +
-                                (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2] * (n_experts - hot);
-        }
+    for (const auto & b : every) all_experts += b[0] + b[1];
     const size_t headroom = 6144 * mib, avail = available_memory();
     const size_t auto_ram = std::clamp(std::min(all_experts + 64 * mib, avail > headroom ? avail - headroom : 0),
                                        2048 * mib, std::max(all_experts + 64 * mib, 2048 * mib));
     const size_t ram = (size_t) setting("ARCANGEL_MISTRAL5_RAM_MB", (int) (auto_ram / mib), 524288) * mib;
     std::vector<size_t> host_budget(layers.size(), expert_layers ? ram / expert_layers : 0);
     std::vector<size_t> native_host(layers.size(), SIZE_MAX);
-    // Share RAM by routing spread: native IQ2 experts, or a hybrid's hot experts plus its cold file's.
-    if ((!mixed || (l_cold && hot)) && have_profile && ram < all_experts &&
-        setting("ARCANGEL_MISTRAL5_BALANCE", 1, 1)) {
-        std::vector<ExpertSlots> slots(layers.size());
-        for (size_t i = 0; i < layers.size(); ++i) {
-            const auto & l = layers[i];
-            if (!l.expert_hidden) continue;
-            const size_t native = (l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes) / l.expert_up.tensor->ne[2];
-            slots[i] = {native, native, (size_t) n_experts};
-            if (l.cold_up.tensor)
-                slots[i] = {native, (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2],
-                            (size_t) hot};
-        }
-        const auto budgets = expert_ram_budgets(slots, profile, ram, vram / expert_layers);
+    const auto assign = [&](const std::vector<std::array<size_t, 2>> & budgets) {
         for (size_t i = 0; i < layers.size(); ++i) {
             host_budget[i] = budgets[i][0] + budgets[i][1];
             if (layers[i].cold_up.tensor) native_host[i] = budgets[i][0];
         }
+    };
+    if (ram >= all_experts) {
+        assign(every);
+    } else if ((!mixed || (l_cold && hot)) && have_profile && setting("ARCANGEL_MISTRAL5_BALANCE", 1, 1)) {
+        // Share RAM by routing spread: native IQ2 experts, or a hybrid's hot experts plus its cold file's.
+        assign(expert_ram_budgets(slots, profile, ram, vram / expert_layers));
     }
-    size_t expert_vram = 0, expert_ram = 0;
+    size_t expert_vram = 0, expert_ram = 0, ram_slots = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
         auto & l = layers[i];
         if (l.expert_hidden) {
@@ -1158,8 +1157,10 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
                                                      native_host[i]);
             expert_vram += l.experts->device_bytes();
             expert_ram += l.experts->host_bytes();
+            ram_slots += l.experts->host_slots();
         }
     }
+    std::fprintf(stderr, "mistral5: RAM slots for %zu of %zu experts\n", ram_slots, (size_t) expert_layers * n_experts);
     queue.wait_and_throw();
     if (early_route && setting("ARCANGEL_MISTRAL5_COPY_QUEUE", 1, 1))
         copy_q.emplace(queue.get_context(), queue.get_device(),
