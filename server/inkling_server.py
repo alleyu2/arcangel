@@ -240,7 +240,6 @@ class Engine:
         L.ink_image_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, f32p, ctypes.c_int, f32p]
         self.check(L.ink_image_init(self.h, vision.n_embd))
-        vision.engine = self.h
         self.vision = vision
 
     def prefill_images(self, toks, pos0, layout):

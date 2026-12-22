@@ -8,6 +8,7 @@ import io
 import math
 import re
 import secrets
+import threading
 import time
 from collections import OrderedDict
 
@@ -72,6 +73,8 @@ def decode(data, side, max_tokens):
         if im.width * im.height > MAX_PIXELS:
             raise ImageError(f"image of {im.width} x {im.height} pixels: too large (the limit is {MAX_PIXELS // 10**6} megapixels)")
         im = PIL.ImageOps.exif_transpose(im)
+        if im.mode.startswith("I"):  # 16-bit gray (PNG): convert() would clip it to white, not scale it
+            im = PIL.Image.fromarray((np.asarray(im).astype(np.uint32) >> 8).clip(0, 255).astype(np.uint8))
         if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:  # transparent: on white
             im = im.convert("RGBA")
             im = PIL.Image.alpha_composite(PIL.Image.new("RGBA", im.size, "white"), im)
@@ -160,7 +163,7 @@ class Encoder:
             raise ValueError(f"--image-max-tokens must be at least {MIN_TOKENS}")
         self.max_tokens = max_tokens
         self.cache = OrderedDict()
-        self.engine = None  # the engine's handle, whose card encodes when it can
+        self.lock = threading.Lock()  # one encoder for every card (--devices): its worker threads run one image at a time
 
     def take(self, body):
         """The request with its image parts decoded and replaced by markers: (body, Media), Media None without images."""
@@ -184,14 +187,18 @@ class Encoder:
         media.images.append(Image(decode(data_url_bytes(url), self.side, self.max_tokens), self.side))
         return {"type": "text", "text": media.marker(len(media.images) - 1)}
 
-    def rows(self, im):
-        """The image's embedding rows [n][n_embd]."""
+    def rows(self, im, engine=None):
+        """The image's embedding rows [n][n_embd]. engine: the handle of the calling engine, whose card encodes if it can."""
+        with self.lock:
+            return self._rows(im, engine)
+
+    def _rows(self, im, engine):
         x = self.cache.get(im.key)
         if x is None:
             t0 = time.time()
             x = np.empty((im.n, self.n_embd), dtype=np.float32)
             rgb = np.ascontiguousarray(im.rgb)
-            on = self.lib.ink_image_encode(self.engine, self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
+            on = self.lib.ink_image_encode(engine, self.h, rgb.ctypes.data_as(ctypes.c_char_p), rgb.shape[1], rgb.shape[0],
                                            x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
             if on < 0:
                 raise RuntimeError("image encoder: " + self.lib.ink_error().decode())

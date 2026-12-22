@@ -47,7 +47,7 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 - **Qwen4 reads images.** `--mmproj mmproj-*.gguf` (or `ARCANGEL_MMPROJ`) loads Qwen4's image projector
   (`qwen3vl_merger`) and `/v1/chat/completions` then takes `image_url` parts with base64 `data:` URLs, several per
   request. Images are encoded on the card in memory borrowed from the expert cache for that moment (or on the CPU); follow-up turns do not encode them
-  again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50).
+  again. Without the option nothing changes. See [docs/vision.md](docs/vision.md) (#50, #53, by ndragon798).
 
 ## v1.3.0
 

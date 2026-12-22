@@ -106,7 +106,7 @@ def main():
             return rows
 
         def read(lay, rows):
-            enc.rows = (lambda _im: ref_rows) if rows == "ref" else own_rows
+            enc.rows = (lambda _im, _engine: ref_rows) if rows == "ref" else own_rows
             e.check(e.lib.ink_restore(e.h, e.SNAP_ZERO))
             e.prefill_images(toks, 0, lay)
 

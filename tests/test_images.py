@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -203,11 +204,39 @@ def test_a_failed_image_prompt_leaves_nothing_behind():
     assert e.read == ok
 
 
+def test_16_bit_gray_is_scaled_not_clipped():
+    ramp = np.linspace(0, 65535, 256 * 128).reshape(128, 256).astype(np.uint16)
+    b = io.BytesIO()
+    Pil.fromarray(ramp).save(b, "PNG")
+    x = images.decode(b.getvalue(), 32, 1024)
+    assert 120 < x.mean() < 135 and x.min() < 5 and x.max() > 250
+
+
+def test_one_image_is_encoded_at_a_time():
+    """Two cards (--devices) share the encoder, whose worker threads cannot run two images at once."""
+    busy, worst = [], []
+
+    def ink_image_encode(eng, h, rgb, w, h_, out):
+        busy.append(eng)
+        time.sleep(0.05)
+        worst.append(len(busy))
+        busy.remove(eng)
+        return 0
+
+    e = encoder()
+    e.h, e.lock, e.lib, e.cache = 1, threading.Lock(), SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
+    ims = [images.Image(np.asarray(solid((i, 0, 0))), 32) for i in range(2)]
+    ts = [threading.Thread(target=e.rows, args=(im, k)) for k, im in enumerate(ims)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert worst == [1, 1]
+
+
 def test_what_the_engine_gets():
     e = srv.Engine.__new__(srv.Engine)
     e.h, e.image_id, e.lp = 1, PAD, None
     e.check = lambda rc: rc
-    e.vision = SimpleNamespace(rows=lambda im: np.arange(im.n * 4, dtype=np.float32).reshape(im.n, 4))
+    e.vision = SimpleNamespace(rows=lambda im, engine: np.arange(im.n * 4, dtype=np.float32).reshape(im.n, 4))
     got = {}
 
     def ink_prefill_images(h, ids, n, pos0, rope, nxt, at, rows, n_img, lp):
@@ -240,7 +269,7 @@ def test_encoded_rows_are_kept_within_the_budget():
         return 0
 
     e = encoder()
-    e.h, e.engine, e.lib, e.cache = 1, 1, SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
+    e.h, e.lock, e.lib, e.cache = 1, threading.Lock(), SimpleNamespace(ink_image_encode=ink_image_encode), images.OrderedDict()
     ims = [images.Image(np.asarray(solid((i, 0, 0))), 32) for i in range(3)]
     e.CACHE_BYTES = 2 * ims[0].n * 4 * 4
     for i in (0, 1, 0, 2, 0, 1):  # 2 evicts 1, the least recently used
