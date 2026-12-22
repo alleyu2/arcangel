@@ -18,6 +18,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 - **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
   the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
+- **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the
+  engine has a kernel for (it was read as IQ4_NL only: `qwen4: embedding format` at the first prompt), decode takes a
+  BF16 `ssm_beta_alpha`, and `attn_q` / `attn_k` / `attn_v` may each have their own format.
 
 ## v1.3.0
 
