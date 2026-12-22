@@ -2362,7 +2362,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
-        chunk = 512;
+        // an integrated GPU reports no free memory (its memory is the system's), so there is nothing to size from: 2048
+        // (~0.8 GB of scratch; Arc 140V, Q2, 32k prompt: 406 tok/s, 263 with 512)
+        const bool unified = q_.get_device().get_info<sycl::info::device::host_unified_memory>();
+        chunk = unified ? 2048 : 512;
         // 4096 with lending (lend_begin): the cache's own slots (S0) hold the scratch and the staging areas in V of them
         const double S0 = (fr - margin - kv - other) / (double) per_slot;
         const double V4 = ((double) 4096 * 385 * 1024 + 2.0 * (h.n_expert - S0) * maxe) / ((double) per_slot - 2.0 * maxe);

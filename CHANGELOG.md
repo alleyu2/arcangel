@@ -23,6 +23,8 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   BF16 `ssm_beta_alpha`, and `attn_q` / `attn_k` / `attn_v` may each have their own format.
 - **Mistral 5 Nano: RAM that fits every expert now holds every expert** (#58). Seraph's automatic budget left 58 of its
   14,336 experts to the SSD, all in its two layers with larger cold experts. The start-up log says how many are covered.
+- **Qwen4 on integrated GPUs: prompt chunk 2,048 instead of 512** (#56). They report no free memory, which the automatic
+  choice read as a full card. Arc 140V, UD-Q2_K_XL, 32k prompt, as reported: 406 tok/s instead of 263.
 
 ## v1.3.0
 
