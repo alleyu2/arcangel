@@ -41,6 +41,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
   host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
   with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
+- **Mistral 5 Nano: conversation stashes** too (10 KB a token). Its experts are pinned in most of the RAM, so the default
+  budget is at most half of what is left once it has loaded.
+- **A prompt that fails to read no longer breaks the requests after it:** the server goes back to an empty conversation.
 
 ## v1.3.0
 

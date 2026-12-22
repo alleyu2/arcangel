@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-card check of Qwen4 conversation stashes (ink_stash): a conversation stashed, overwritten by a longer other one,
+"""Real-card check of Qwen4 and Mistral 5 Nano conversation stashes (ink_stash): a conversation stashed, overwritten by a longer other one,
 then restored must continue exactly as if it had never left the card.
 
     ARCANGEL_DEVICE=0 Q4_CACHE_SLOTS=32 PYTHONPATH=server python tests/stash_qwen4.py --model Qwen4-...-00001-of-00002.gguf
@@ -9,6 +9,7 @@ saved and stashed; B (8003 tokens) then overwrites its K/V rows, pooled keys and
 restored and Y appended: the next-token distribution must match the same run without B in between (KL against it as
 small as a second uninterrupted run's: the engine is not bit-repeatable, its expert cache and CPU-computed misses
 differ from run to run), and a control (A's plain snapshot, without K/V, restored after B) must be far off.
+Nano has no control: it drops a plain snapshot once its rows are overwritten, so restoring it must be refused.
 Greedy continuations are compared too, for information (random-token prompts leave many near-ties).
 """
 import argparse
@@ -32,9 +33,10 @@ def main():
     ap.add_argument("--kv-bits", type=int, default=8)
     ap.add_argument("--gen", type=int, default=48)
     a = ap.parse_args()
-    e = srv.Engine(a.lib, a.model, a.n_ctx, 0, a.kv_bits, 4.0)
+    nano = srv.gguf_arch(a.model) == "nemochonk"
+    e = srv.Engine(a.lib, a.model, a.n_ctx, 0, 16 if nano else a.kv_bits, 4.0)
     L = e.lib
-    assert e.arch == 1, "a Qwen4 GGUF"
+    assert e.arch in (1, 2), "a Qwen4 or Mistral 5 Nano GGUF"
     print(f"stash: {e.stash_bpt} bytes a token", flush=True)
     # token sequences of ordinary vocabulary ids (deterministic, different between A and B)
     # A: a random sequence R twice (+1 token: mid-block); Y restarts R. Continuing R needs A's keys and values (the
@@ -92,10 +94,14 @@ def main():
 
     # control: the plain snapshot (recurrent state only) after B: its K/V are B's, so the output must differ
     from_zero(B)
-    e.check(L.ink_restore(e.h, PA))
-    e.prefill(Y, len(A))
-    d_ctrl = dist()
-    ctrl = greedy(len(A) + len(Y), int(e.logits.argmax()))
+    if nano:
+        assert L.ink_restore(e.h, PA) == -1, "a snapshot whose K/V rows are gone was restored"
+        d_ctrl, ctrl = None, []
+    else:
+        e.check(L.ink_restore(e.h, PA))
+        e.prefill(Y, len(A))
+        d_ctrl = dist()
+        ctrl = greedy(len(A) + len(Y), int(e.logits.argmax()))
 
     # the reference once more: how repeatable is the engine itself (its expert cache has changed since)?
     from_zero(A)
@@ -107,8 +113,9 @@ def main():
     print(f"stash {t_stash * 1000:.0f} ms, restore {t_restore * 1000:.0f} ms ({len(A)} tokens)")
     print(f"restored stash: {same} of {a.gen} greedy tokens match the uninterrupted run")
     print(f"reference run again: {sum(x == y for x, y in zip(ref, ref2))} of {a.gen} match (the engine's own repeatability)")
-    print(f"control (snapshot without K/V): {sum(x == y for x, y in zip(ref, ctrl))} of {a.gen} match")
-    k_got, k_ref2, k_ctrl = kl(d_ref, d_got), kl(d_ref, d_ref2), kl(d_ref, d_ctrl)
+    print("control (snapshot without K/V): " + ("refused, as it should be" if nano else
+          f"{sum(x == y for x, y in zip(ref, ctrl))} of {a.gen} match"))
+    k_got, k_ref2, k_ctrl = kl(d_ref, d_got), kl(d_ref, d_ref2), float("nan") if nano else kl(d_ref, d_ctrl)
     print(f"KL against the reference's next-token distribution: restored stash {k_got:.4f}, second reference run "
           f"{k_ref2:.4f}, control {k_ctrl:.4f}")
     acc = lambda out: sum(x == y for x, y in zip(out, want)) / a.gen

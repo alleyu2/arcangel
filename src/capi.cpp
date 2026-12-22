@@ -611,7 +611,10 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->mistral5) throw std::runtime_error("mistral5: conversation stashes are unavailable");
+        if (h->mistral5) {
+            h->mistral5->stash(src, dst);
+            return 0;
+        }
         if (h->q4) {
             h->q4->stash(src, dst);
             return 0;
@@ -701,9 +704,10 @@ int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * 
         return 0;
     });
 }
-// host RAM a stashed conversation takes per token (Qwen4; 0: the caller's own estimate, Inkling)
+// host RAM a stashed conversation takes per token (Qwen4, Mistral 5 Nano; 0: the caller's own estimate, Inkling)
 long long ink_stash_bytes_per_token(void * hp) {
     auto * h = (Handle *) hp;
+    if (h && h->mistral5) return (long long) h->mistral5->stash_bytes_per_token();
     return h && h->q4 ? (long long) h->q4->stash_bytes_per_token() : 0;
 }
 int ink_drop(void * hp, int id) {

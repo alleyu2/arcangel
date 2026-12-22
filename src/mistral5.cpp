@@ -494,7 +494,27 @@ struct Engine::Impl {
         bool device = false;
         int pos = 0;
         std::vector<float> state, hidden;
+        // stashes only: every attention layer's K/V rows [0, pos), one array after the other (each_kv's order).
+        // Shared, never written once filled.
+        std::shared_ptr<uint8_t[]> rows;
     };
+    // f(array, bytes a token) for each per-position array of the attention layers, the MTP block's too
+    template <typename F> void each_kv(F f) const {
+        for (const auto & l : layers) {
+            if (l.keys) {
+                f((uint8_t *) l.keys, head_dim * sizeof(sycl::half));
+                f((uint8_t *) l.values, head_dim * sizeof(sycl::half));
+                f((uint8_t *) l.index_keys, idx_dim * sizeof(sycl::half));
+            } else if (l.keys8) {
+                f((uint8_t *) l.keys8, (size_t) head_dim);
+                f((uint8_t *) l.values8, (size_t) head_dim);
+                f((uint8_t *) l.index_keys8, (size_t) idx_dim);
+                f((uint8_t *) l.key_scales, head_dim / 32 * sizeof(float));
+                f((uint8_t *) l.value_scales, head_dim / 32 * sizeof(float));
+                f((uint8_t *) l.index_scales, idx_dim / 32 * sizeof(float));
+            }
+        }
+    }
     std::map<int, Snapshot> snapshots;
     std::optional<Snapshot> check_base;
     std::vector<int32_t> check_tokens;
@@ -2279,8 +2299,9 @@ void Engine::Impl::apply(const Snapshot & snap) {
     position = snap.pos;
 }
 
+// The rows from pos on are about to be overwritten: snapshots past it lose theirs. Stashes have their own copy.
 void Engine::Impl::invalidate(int pos) {
-    std::erase_if(snapshots, [pos](const auto & entry) { return entry.second.pos > pos; });
+    std::erase_if(snapshots, [pos](const auto & entry) { return entry.second.pos > pos && !entry.second.rows; });
 }
 
 void Engine::Impl::check_bounds(const int32_t * tokens, int count, int pos) const {
@@ -2490,6 +2511,16 @@ int Engine::restore(int id) {
     auto & e = *impl_;
     const auto it = e.snapshots.find(id);
     if (it == e.snapshots.end()) return -1;
+    if (const auto & snap = it->second; snap.rows) {
+        // another conversation's rows replace the live ones, which every plain snapshot relies on
+        std::erase_if(e.snapshots, [](const auto & entry) { return entry.second.pos > 0 && !entry.second.rows; });
+        e.position = -1;  // until apply: a failed copy leaves no usable sequence
+        const uint8_t * from = snap.rows.get();
+        e.each_kv([&](uint8_t * array, size_t bytes) {
+            if (snap.pos) e.queue.memcpy(array, from, snap.pos * bytes);
+            from += snap.pos * bytes;
+        });
+    }
     e.apply(it->second);
     e.check_base.reset();
     e.check_tokens.clear();
@@ -2497,5 +2528,29 @@ int Engine::restore(int id) {
 }
 
 void Engine::drop(int id) { impl_->snapshots.erase(id); }
+
+size_t Engine::stash_bytes_per_token() const {
+    size_t bytes = 0;
+    impl_->each_kv([&](uint8_t *, size_t b) { bytes += b; });
+    return bytes;
+}
+
+void Engine::stash(int src, int dst) {
+    auto & e = *impl_;
+    const auto it = e.snapshots.find(src);
+    if (it == e.snapshots.end()) throw std::runtime_error("mistral5: stash: no snapshot " + std::to_string(src));
+    Impl::Snapshot snap = it->second;
+    if (!snap.rows) {
+        const size_t n = snap.pos;
+        snap.rows = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, n * stash_bytes_per_token())]);
+        uint8_t * to = snap.rows.get();
+        e.each_kv([&](uint8_t * array, size_t bytes) {
+            if (n) e.queue.memcpy(to, array, n * bytes);
+            to += n * bytes;
+        });
+        e.queue.wait_and_throw();
+    }
+    e.snapshots.insert_or_assign(dst, std::move(snap));
+}
 
 }  // namespace ink::mistral5

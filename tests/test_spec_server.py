@@ -860,6 +860,47 @@ def test_an_exact_repeat_reads_nothing_and_keeps_its_logits():
     assert _load(e, p[:-1] + [9]) == 1
 
 
+def test_a_failed_read_leaves_nothing_to_stash_or_continue():
+    e = _bare_engine()
+    a, b = list(range(1, 2000)), list(range(5000, 9000))
+    _load(e, a)
+    good = e.prefill
+
+    def broken(toks, start):
+        raise RuntimeError("engine: out of memory")
+
+    e.prefill = broken
+    with pytest.raises(RuntimeError):
+        e.load_prompt(b)
+    e.prefill = good
+    assert (e.tokens, e.prompt_len, e.read) == ([], 0, [])
+    assert [p for _, p in e.stash] == [a]  # stashed before the read began: still good
+    assert _load(e, b) == len(b)
+    assert _load(e, a) == 0
+
+
+def test_a_conversation_that_cannot_be_stashed_does_not_fail_the_request(capsys):
+    e = _bare_engine()
+    a, b = list(range(1, 2000)), list(range(5000, 7000))
+    _load(e, a)
+    e.stash_budget = 1000  # smaller than the conversation: not copied just to be dropped
+    e.lib.ink_stash = lambda *x: pytest.fail("copied a conversation the budget cannot hold")
+    assert _load(e, b) == len(b)
+    e.stash_budget = 1 << 40
+    e.lib.ink_stash = lambda *x: -1
+    e.lib.ink_error = lambda: b"bad alloc"
+    assert _load(e, a) == len(a)
+    assert "not stashed (bad alloc)" in capsys.readouterr().out and not e.stash
+
+
+def test_default_stash_ram(tmp_path):
+    m = tmp_path / "meminfo"
+    m.write_text("MemTotal:       33554432 kB\nMemFree:         1048576 kB\nMemAvailable:    6291456 kB\nHugePages_Total:       0\n")
+    assert srv.Engine.default_stash_gb(1, m) == 8.0
+    assert srv.Engine.default_stash_gb(2, m) == 3.0  # Nano: its experts are pinned in most of the RAM
+    assert srv.Engine.default_stash_gb(2, tmp_path / "none") == 1.0
+
+
 def test_a_stashed_prompt_serves_a_shorter_prefix():
     # issue #24: long (74k) and its follow-up (long + 22) alternate with short requests. The follow-up came from long's
     # stash, but long itself -- a strict prefix of the live follow-up -- was read again on every pass.

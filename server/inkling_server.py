@@ -127,8 +127,6 @@ class Engine:
             L.ink_alive.argtypes = [ctypes.c_void_p]
         self.has_mtp = False
         if self.arch in (1, 2):
-            if self.arch == 2:
-                self.STASH_MIN = 1 << 30  # Mistral 5 Nano: no conversation stashes
             self.has_mtp = self.arch == 1
             if hasattr(L, "ink_has_mtp"):
                 L.ink_has_mtp.argtypes = [ctypes.c_void_p]
@@ -194,14 +192,25 @@ class Engine:
             bpt = L.ink_stash_bytes_per_token(self.h)
             if bpt > 0:
                 self.stash_bpt = bpt
-        if stash_ram_gb is None:  # default: a quarter of the machine's RAM
-            try:
-                kb = int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal")).split()[1])
-                stash_ram_gb = kb / 2**20 / 4
-            except (OSError, StopIteration, ValueError):
-                stash_ram_gb = 4.0
+            elif self.arch == 2:
+                self.STASH_MIN = 1 << 30  # a library whose Nano engine has no conversation stashes
+        elif self.arch in (1, 2):
+            self.STASH_MIN = 1 << 30
+        if stash_ram_gb is None:
+            stash_ram_gb = self.default_stash_gb(self.arch)
         self.stash_budget = stash_ram_gb * 2**30
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
+
+    @staticmethod
+    def default_stash_gb(arch, meminfo="/proc/meminfo"):
+        """A quarter of the machine's RAM. Mistral 5 Nano pins what RAM is free, but for ~6 GiB, for its experts: there
+        at most half of what is left once it has loaded."""
+        try:
+            with open(meminfo) as f:
+                gb = {k: int(v.split()[0]) / 2**20 for k, v in (l.split(":", 1) for l in f if l.startswith("Mem"))}
+            return min(gb["MemTotal"] / 4, gb["MemAvailable"] / 2) if arch == 2 else gb["MemTotal"] / 4
+        except (OSError, KeyError, ValueError, IndexError):
+            return 1.0 if arch == 2 else 4.0
 
     def check(self, rc):
         if rc < 0:
@@ -318,10 +327,14 @@ class Engine:
         ptoks = self.tokens[:self.prompt_len]
         if any(p == ptoks for _, p in self.stash):
             return
+        if len(ptoks) * self.stash_bpt > self.stash_budget:  # _trim_stash would drop it at once
+            return
         sid = self.next_id
         self.next_id += 1
         t0 = time.time()
-        self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
+        if self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid) < 0:  # no RAM for it, say: only a later re-read is at stake
+            print(f"cache: conversation not stashed ({self.lib.ink_error().decode()})", flush=True)
+            return
         self.stash.append((sid, ptoks))
         if self.stash_logits is None:
             self.stash_logits = {}
@@ -400,7 +413,13 @@ class Engine:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
         if start < len(toks):
-            self.prefill(toks[start:], start)
+            try:
+                self.prefill(toks[start:], start)
+            except Exception:
+                # part of the old conversation may be overwritten: nothing here may be continued or stashed
+                self.tokens, self.prompt_len, self.prompt_logits = [], 0, None
+                self.lib.ink_restore(self.h, self.SNAP_ZERO)
+                raise
             self.prompt_logits = self.logits.copy()
         else:
             self.logits[:] = self.prompt_logits  # the request is exactly the snapshotted prompt
