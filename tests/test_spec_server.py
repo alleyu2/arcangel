@@ -1119,3 +1119,32 @@ def test_a_request_waiting_for_a_card_gives_up_when_its_client_leaves(stream):
             s.release_card(1)
             httpd.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize("devices, ctx, want", [("1", "4096", ([4096], "1")), ("1,0", "8192,4096", ([8192, 4096], None)),
+                                                (None, "4096", ([4096], None))])
+def test_one_listed_card_is_the_one_used(monkeypatch, devices, ctx, want):
+    """--devices with one card opens the engine the usual way, so the library must be told which card."""
+    import argparse
+    monkeypatch.setenv("ARCANGEL_DEVICE", "")  # restored afterwards, whatever parse_card_args sets
+    monkeypatch.delenv("ARCANGEL_DEVICE")
+    args = SimpleNamespace(devices=devices, n_ctx=ctx, kv_bits="8")
+    srv.parse_card_args(argparse.ArgumentParser(), args)
+    assert (args.n_ctxs, os.environ.get("ARCANGEL_DEVICE")) == want
+
+
+def test_run_sh_passes_the_cards(tmp_path):
+    """run.sh reads arcangel.env without exporting it: ARCANGEL_DEVICES has to become an argument."""
+    import shutil
+    import subprocess
+    shutil.copy(Path(srv.__file__).parent / "run.sh", tmp_path / "run.sh")
+    python = tmp_path / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\necho "$@"\n')
+    python.chmod(0o755)
+    conf = tmp_path / "arcangel.env"
+    conf.write_text("ARCANGEL_MODEL=m.gguf\nARCANGEL_DEVICES=1,0\nARCANGEL_CTX=262144,98304\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ARCANGEL_")}
+    env.update(ARCANGEL_CONFIG=str(conf), ONEAPI_ROOT=str(tmp_path))
+    out = subprocess.run(["bash", str(tmp_path / "run.sh")], env=env, capture_output=True, text=True, check=True).stdout
+    assert "--devices 1,0" in out and "--n-ctx 262144,98304" in out

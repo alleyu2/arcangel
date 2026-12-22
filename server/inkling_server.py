@@ -1885,6 +1885,8 @@ def parse_card_args(ap, args):
         ap.error("--kv-bits: 16, 8 or 4")
     if len(set(args.devices)) != len(args.devices):
         ap.error("--devices: a card listed twice")
+    if len(args.devices) == 1:  # one engine, opened the usual way: on that card
+        os.environ["ARCANGEL_DEVICE"] = str(args.devices[0])
 
 
 def main():
