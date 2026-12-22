@@ -92,6 +92,7 @@ public:
     size_t preload(ExpertReaders & readers);
     size_t device_bytes() const;
     size_t host_bytes() const;
+    size_t host_slots() const;  // experts the RAM tier can hold
 
 private:
     struct Impl;

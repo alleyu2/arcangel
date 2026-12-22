@@ -14,6 +14,37 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased (nightly)
+
+- **`docker stop` ends the server at once.** It took Docker's whole grace period and then killed the server: in a container
+  the server is process 1, for which the kernel ignores a SIGTERM without a handler. Also while the model loads.
+- **Qwen4: IsValorum's VAL-APEX MiniPlus V3 tensor formats run** (#51). `token_embd.weight` may be any format the
+  engine has a kernel for (it was read as IQ4_NL only: `qwen4: embedding format` at the first prompt), decode takes a
+  BF16 `ssm_beta_alpha`, and `attn_q` / `attn_k` / `attn_v` may each have their own format.
+- **Mistral 5 Nano: RAM that fits every expert now holds every expert** (#58). Seraph's automatic budget left 58 of its
+  14,336 experts to the SSD, all in its two layers with larger cold experts. The start-up log says how many are covered.
+- **Qwen4 on integrated GPUs: prompt chunk 2,048 instead of 512** (#56). They report no free memory, which the automatic
+  choice read as a full card. Arc 140V, UD-Q2_K_XL, 32k prompt, as reported: 406 tok/s instead of 263.
+- **Metrics by card:** with several cards (`ARCANGEL_DEVICES`), the per-request metrics and the engine gauges carry a
+  `device` label (the card that ran the request), so Grafana can show each card's speed, requests and context. The
+  gauges were summed over the cards before (`context_size_tokens` read 360448 for 256k + 96k), and
+  `stashed_conversations` counted only the first card's. One engine: unchanged unless `ARCANGEL_DEVICE` is set.
+- **Qwen4 on two cards, two requests at once (EXPERIMENTAL):** `ARCANGEL_DEVICES=1,0` (`--devices`) runs one engine on
+  each listed card in one process, each with its own context (`ARCANGEL_CTX=262144,98304`), K/V cache and
+  conversations; a request goes to the card holding its conversation. The engines share one pinned host copy of the
+  experts and one mapping of the n-gram table (C API `ink_open_shared`) where two servers would each pin their own.
+  Qwen4 UD-Q2_K_XL on a Pro B50 + B580: 13.6 GiB of host RAM instead of 26.6 GiB for two servers, same speed.
+- **Stashing when two conversations share a long start:** a conversation is now stashed whenever switching would lose
+  1,024+ of its tokens. Before, two agent sessions with the same long system prompt never stashed each other. The log
+  now says when a conversation is stashed, switched back to (with the restore time) or dropped.
+- **Qwen4: conversation stashes.** Switching between two long conversations no longer re-reads the other one from
+  scratch (a 160k-token conversation: ~160 s on a B50). As with Inkling, the server keeps up to three conversations in
+  host RAM: their K/V rows, the indexer's pooled keys and the recurrent state (C API `ink_stash`; ~13.4 KB a token
+  with 8-bit K/V, `--stash-ram-gb` / `ARCANGEL_STASH_RAM_GB` sets the budget).
+- **Mistral 5 Nano: conversation stashes** too (10 KB a token). Its experts are pinned in most of the RAM, so the default
+  budget is at most half of what is left once it has loaded.
+- **A prompt that fails to read no longer breaks the requests after it:** the server goes back to an empty conversation.
+
 ## v1.3.0
 
 Released 2026-12-20.

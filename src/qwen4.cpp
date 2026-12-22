@@ -223,6 +223,34 @@ template <typename F> void dispatch(uint32_t type, F && f) {
     }
 }
 
+// n embedding rows (tok[0..n) in device memory; null: the first n rows) of any format dispatch() knows -> out: each
+// row's D values, written `copies` times in a row (the 4 residual streams; 1 for the MTP block). The table keeps the
+// file's layout, not a repacked one (Model::Model).
+void embed_rows(sycl::queue & q, const Wt & E, const int32_t * tok, int n, int D, int copies, float * out) {
+    const uint8_t * ep = E.p;
+    const size_t erb = E.row_bytes;
+    dispatch(E.type, [&](auto tag) {
+        constexpr uint32_t T = decltype(tag)::value;
+        q.parallel_for(sycl::range<1>((size_t) n * D / 32), [=](sycl::id<1> c) {
+            constexpr q::BlockShape bs = q::shape(T);
+            const int r = (int) (c[0] / (D / 32)), e0 = (int) (c[0] % (D / 32)) * 32;
+            const uint8_t * b = ep + (size_t) (tok ? tok[r] : r) * erb + (size_t) (e0 / bs.elems) * bs.bytes;
+            float v[32];
+            if constexpr (bs.elems == 1) {
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t * p = b + (size_t) j * bs.bytes;
+                    v[j] = T == q::F32 ? sycl::bit_cast<float>(q::rd32(p)) : T == q::F16 ? q::f16(p) : q::bf16(p);
+                }
+            } else {
+                q::decode32(T, b, (e0 % bs.elems) / 32, v);
+            }
+            float * o = out + (size_t) r * copies * D + e0;
+            for (int s = 0; s < copies; ++s)
+                for (int j = 0; j < 32; ++j) o[(size_t) s * D + j] = v[j];
+        });
+    });
+}
+
 // llama.cpp's CPU matmuls round the activations to the weight format's dot type first (Q8_0 for Q8_0 / IQ4_NL weights,
 // Q8_K for the K and IQ formats, bf16 / f16 for those weights); the reference engine does the same so it can be compared
 // value for value (the fast kernels quantize activations to int8 anyway)
@@ -1950,7 +1978,11 @@ GgufTensor slice_tensor(const GgufTensor & t, const Ranges & rows, const Ranges 
 }
 }  // namespace
 
-Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_(q) {
+Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n, const Model * host_from) : q_(q) {
+    if (host_from && (tp_n != 1 || host_from->hp.tp_n != 1))
+        throw std::runtime_error("qwen4: shared host experts are for whole models, not tensor-parallel shards");
+    if (host_from && host_from->queue().get_context() != q.get_context())
+        throw std::runtime_error("qwen4: shared host experts need one SYCL context holding both cards");
     f0_ = std::make_unique<GgufFile>(path);
     const GgufFile & f = *f0_;
     if (f.get("general.architecture").s != "qwen4exp") throw std::runtime_error("qwen4: not a qwen4exp model");
@@ -1958,7 +1990,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     const size_t k = p1.find("-00001-of-00002.gguf");
     if (k == std::string::npos) throw std::runtime_error("qwen4: expected the first of two shards (...-00001-of-00002.gguf)");
     p1.replace(k, 20, "-00002-of-00002.gguf");
-    f1_ = std::make_unique<GgufFile>(p1);
+    if (!host_from) f1_ = std::make_unique<GgufFile>(p1);  // with host_from, its mapping holds the n-gram table
 
     const std::string a = "qwen4exp.";
     auto gi = [&](const std::string & n) { return (int) f.get(a + n).as_int(); };
@@ -2069,7 +2101,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
-    auto load = [&](const GgufTensor & t0, bool host) {
+    auto load = [&](const GgufTensor & t0, bool host, bool repack_ok = true) {
         Ranges rows, cols;
         plan(t0.name, rows, cols);
         std::vector<uint8_t> sbuf;
@@ -2078,7 +2110,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             if (!keep_pages) f.release(t0.data, t0.n_bytes);
         };
         Wt w;
-        if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
+        if (!host && repack && repack_ok && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
             const size_t rows = (size_t) t.ne[1], nsb = (size_t) t.ne[0] / 256;
             const size_t lb = rows * nsb * 128, hb = rows * nsb * 64, mb = rows * nsb * 18;
@@ -2109,7 +2141,7 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             w.arb2 = nsb * 18;
             return w;
         }
-        if (!host && repack && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
+        if (!host && repack && repack_ok && t.ne[1] > 1 && (t.type == q::Q8_0 || t.type == q::Q4_K || t.type == q::Q5_K || t.type == q::Q6_K)) {
             uint64_t tot = 0;
             const W k = load_weight(q_, &t, t.name, tot, allocs_, true);
             rel();
@@ -2178,7 +2210,12 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
     };
     auto dev = [&](const std::string & n) { return load(need(f, n), false); };
     auto opt = [&](const std::string & n) { const GgufTensor * t = f.tensor(n); return t ? load(*t, false) : Wt{}; };
-    tok_embd = dev("token_embd.weight");
+    {
+        // read a row at a time by its file format (embed_rows), never by a matrix kernel: keep the file's layout
+        const GgufTensor & t = need(f, "token_embd.weight");
+        tok_embd = load(t, false, false);
+        dispatch(t.type, [](auto) {});  // a format without a row reader fails here, not at the first prompt
+    }
     output = dev("output.weight");
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
@@ -2222,9 +2259,16 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        if (host_from) {  // the other model's pinned host copies (visible to this card: one context)
+            const Layer & H = host_from->layers.at(il);
+            L.gate_exps = H.gate_exps;
+            L.up_exps = H.up_exps;
+            L.down_exps = H.down_exps;
+        } else {
+            L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
+            L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
+            L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        }
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2238,6 +2282,12 @@ Model::Model(sycl::queue & q, const std::string & path, int tp_i, int tp_n) : q_
             L.head_up = dev(b + "nextn.hc_head_up.weight");
         }
         (void) opt;
+    }
+    if (host_from) {  // the n-gram table: the other model's mapping
+        ple_table = host_from->ple_table;
+        ple_type = host_from->ple_type;
+        ple_row_bytes = host_from->ple_row_bytes;
+        return;
     }
     const GgufTensor & pt = need(*f1_, "per_layer_token_embd.weight");
     ple_table = pt.data;
@@ -2329,7 +2379,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
-        chunk = 512;
+        // an integrated GPU reports no free memory (its memory is the system's), so there is nothing to size from: 2048
+        // (~0.8 GB of scratch; Arc 140V, Q2, 32k prompt: 406 tok/s, 263 with 512)
+        const bool unified = q_.get_device().get_info<sycl::info::device::host_unified_memory>();
+        chunk = unified ? 2048 : 512;
         // 4096 with lending (lend_begin): the cache's own slots (S0) hold the scratch and the staging areas in V of them
         const double S0 = (fr - margin - kv - other) / (double) per_slot;
         const double V4 = ((double) 4096 * 385 * 1024 + 2.0 * (h.n_expert - S0) * maxe) / ((double) per_slot - 2.0 * maxe);
@@ -3157,21 +3210,11 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
         return logits_host_;
     }
     const int D = h.n_embd, HD = h.hc * D;
-    // embedding row (IQ4_NL) -> the 4 streams
+    // embedding row -> the 4 streams
     {
-        const Wt & E = m_.tok_embd;
-        const uint8_t * row = E.p + (size_t) tok * E.row_bytes;
-        float * r = res_;
-        const uint32_t et = E.type;
-        q_.parallel_for(sycl::range<1>(D / 32), [=](sycl::id<1> c) {
-            float v[32];
-            const q::BlockShape bs = q::shape(et);
-            const int e0 = (int) c[0] * 32;
-            if (et == q::IQ4_NL) q::decode32(q::IQ4_NL, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            else q::decode32(et, row + (e0 / bs.elems) * bs.bytes, (e0 % bs.elems) / 32, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[s * D + e0 + j] = v[j];
-        });
+        Wt row = m_.tok_embd;
+        row.p += (size_t) tok * row.row_bytes;
+        embed_rows(q_, row, nullptr, 1, D, 4, res_);
     }
     emit("hc_init", -1, res_, HD);
     // Q4_PROF: time per phase (waits at each phase boundary), printed every 16 steps
@@ -3330,19 +3373,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
     {
         int32_t * dt = b_ids_;
         q_.memcpy(dt, toks, (size_t) T * sizeof(int32_t));
-        const Wt & E = m_.tok_embd;
-        const uint8_t * ep = E.p;
-        const size_t erb = E.row_bytes;
-        float * r = b_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
-            const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-            float v[32];
-            const uint8_t * row = ep + (size_t) dt[tt] * erb;
-            q::decode32(q::IQ4_NL, row + (e0 / 32) * 18, 0, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
-        });
-        if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
+        embed_rows(q_, m_.tok_embd, dt, T, D, 4, b_res_);
     }
     tick(0);
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
@@ -3435,13 +3466,8 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     // e = rmsnorm(embedding) * enorm, h = per-stream rmsnorm(h) * hnorm, x_s = eh_proj . [e ; h_s]
     int32_t * dt = b_ids_;
     q_.memcpy(dt, toks, (size_t) R * sizeof(int32_t));
-    const uint8_t * ep = m_.tok_embd.p;
-    const size_t erb = m_.tok_embd.row_bytes;
     float * e = b_mixed_;
-    q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
-        const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-        q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
-    });
+    embed_rows(q_, m_.tok_embd, dt, R, D, 1, e);
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
     rms(q_, hin, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
@@ -3970,8 +3996,143 @@ void Engine::save(int id) {
             q_.memcpy(sn.ktail.data() + ((size_t) a * P + (t % P)) * ID, kr + (size_t) (t % kring_) * ID, ID * sizeof(float));
         ++a;
     }
+    sn.kv.reset();
+    sn.kp.reset();
+    sn.full = false;
     q_.wait();
     sn.toks = toks_;
+}
+
+size_t Engine::stash_bytes_per_token() const {
+    const Hp & h = m_.hp;
+    size_t na = 0;
+    for (uint8_t * k : kc_) na += k != nullptr;
+    return na * (2 * (size_t) h.n_head_kv * kv_rb(kv_bits_) + (size_t) h.idx_dim * sizeof(float) / h.idx_pool);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// session cache blobs (server/session_cache.py)
+
+void Engine::kv_layout(int64_t * out) const {
+    const Hp & h = m_.hp;
+    int64_t na = 0, nr = 0;
+    for (uint8_t * k : kc_) na += k != nullptr;
+    for (int il = 0; il < h.n_layer; ++il) nr += h.recurrent[il];
+    const int64_t rowb = (int64_t) h.n_head_kv * kv_rb(kv_bits_);
+    const int64_t HD = (int64_t) h.hc * h.n_embd;
+    const int64_t state = (nr * h.ssm_heads * h.ssm_state * h.ssm_state + nr * (h.ssm_conv - 1) * h.conv_ch() +
+                           (int64_t) (h.ple_conv - 1) * h.ple_ngram * HD + HD + na * h.idx_pool * h.idx_dim) * (int64_t) sizeof(float);
+    out[0] = SESSION_FORMAT;
+    out[1] = na;
+    out[2] = 2 * rowb * na;                          // K and V of one token, every attention layer
+    out[3] = (int64_t) h.idx_dim * sizeof(float) * na;  // one pooled block, every attention layer
+    out[4] = h.idx_pool;
+    out[5] = state;
+    out[6] = kv_bits_;
+    out[7] = n_ctx_;
+}
+
+void Engine::rows_read(int p0, int p1, int b0, int b1, void * dst) {
+    const Hp & h = m_.hp;
+    if (p0 < 0 || p1 < p0 || p1 > (int) toks_.size() || b0 < 0 || b1 < b0 || b1 > (int) toks_.size() / h.idx_pool)
+        throw std::runtime_error("qwen4: rows_read: range outside the sequence");
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), n = (size_t) (p1 - p0), nb = (size_t) (b1 - b0), ID = h.idx_dim;
+    uint8_t * o = (uint8_t *) dst;
+    for (size_t il = 0; il < kc_.size(); ++il) {
+        if (!kc_[il]) continue;
+        if (n) {
+            q_.memcpy(o, kc_[il] + (size_t) p0 * rowb, n * rowb);
+            q_.memcpy(o + n * rowb, vc_[il] + (size_t) p0 * rowb, n * rowb);
+        }
+        o += 2 * n * rowb;
+        if (nb) q_.memcpy(o, kpl_[il] + (size_t) b0 * ID, nb * ID * sizeof(float));
+        o += nb * ID * sizeof(float);
+    }
+    q_.wait();
+}
+
+void Engine::rows_write(int p0, int p1, int b0, int b1, const void * src) {
+    const Hp & h = m_.hp;
+    if (p0 < 0 || p1 < p0 || p1 > n_ctx_ || b0 < 0 || b1 < b0 || b1 > n_ctx_ / h.idx_pool + 1)
+        throw std::runtime_error("qwen4: rows_write: range outside the context");
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), n = (size_t) (p1 - p0), nb = (size_t) (b1 - b0), ID = h.idx_dim;
+    const uint8_t * s = (const uint8_t *) src;
+    for (size_t il = 0; il < kc_.size(); ++il) {
+        if (!kc_[il]) continue;
+        if (n) {
+            q_.memcpy(kc_[il] + (size_t) p0 * rowb, s, n * rowb);
+            q_.memcpy(vc_[il] + (size_t) p0 * rowb, s + n * rowb, n * rowb);
+        }
+        s += 2 * n * rowb;
+        if (nb) q_.memcpy(kpl_[il] + (size_t) b0 * ID, s, nb * ID * sizeof(float));
+        s += nb * ID * sizeof(float);
+    }
+    q_.wait();
+}
+
+void Engine::state_save(int id, void * dst) {
+    auto it = snaps_.find(id);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: state_save: no snapshot " + std::to_string(id));
+    const Snap & sn = it->second;
+    int64_t lay[8];
+    kv_layout(lay);
+    const size_t want = (sn.ssm.size() + sn.conv.size() + sn.ple.size() + sn.pending.size() + sn.ktail.size()) * sizeof(float);
+    if ((int64_t) want != lay[5]) throw std::runtime_error("qwen4: state_save: snapshot of an unexpected size");
+    float * o = (float *) dst;
+    for (const std::vector<float> * v : {&sn.ssm, &sn.conv, &sn.ple, &sn.pending, &sn.ktail}) {
+        std::memcpy(o, v->data(), v->size() * sizeof(float));
+        o += v->size();
+    }
+}
+
+void Engine::state_load(int id, const int32_t * toks, int n, const void * src) {
+    const Hp & h = m_.hp;
+    if (n < 0 || n >= n_ctx_) throw std::runtime_error("qwen4: state_load: sequence longer than the context");
+    int nr = 0, na = 0;
+    for (int il = 0; il < h.n_layer; ++il) nr += h.recurrent[il];
+    for (float * kr : kraw_) na += kr != nullptr;
+    const size_t HD = (size_t) h.hc * h.n_embd;
+    Snap sn;
+    sn.ssm.resize((size_t) nr * h.ssm_heads * h.ssm_state * h.ssm_state);
+    sn.conv.resize((size_t) nr * (h.ssm_conv - 1) * h.conv_ch());
+    sn.ple.resize((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
+    sn.pending.resize(HD);
+    sn.ktail.resize((size_t) na * h.idx_pool * h.idx_dim);
+    const float * s = (const float *) src;
+    for (std::vector<float> * v : {&sn.ssm, &sn.conv, &sn.ple, &sn.pending, &sn.ktail}) {
+        std::memcpy(v->data(), s, v->size() * sizeof(float));
+        s += v->size();
+    }
+    sn.toks.assign(toks, toks + n);
+    snaps_[id] = std::move(sn);
+}
+
+void Engine::stash(int src, int dst) {
+    const Hp & h = m_.hp;
+    auto it = snaps_.find(src);
+    if (it == snaps_.end()) throw std::runtime_error("qwen4: stash: no snapshot " + std::to_string(src));
+    Snap sn = it->second;  // the recurrent state (and, for a stash of a stash, its shared rows)
+    if (!sn.full) {
+        const size_t p = sn.toks.size(), rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_);
+        const size_t ID = h.idx_dim, nb = p / h.idx_pool;
+        size_t na = 0;
+        for (uint8_t * k : kc_) na += k != nullptr;
+        sn.kv = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, na * 2 * p * rowb)]);
+        sn.kp = std::shared_ptr<float[]>(new float[std::max<size_t>(1, na * nb * ID)]);
+        size_t a = 0;
+        for (size_t il = 0; il < kc_.size(); ++il) {
+            if (!kc_[il]) continue;
+            if (p) {
+                q_.memcpy(sn.kv.get() + (2 * a) * p * rowb, kc_[il], p * rowb);
+                q_.memcpy(sn.kv.get() + (2 * a + 1) * p * rowb, vc_[il], p * rowb);
+            }
+            if (nb) q_.memcpy(sn.kp.get() + a * nb * ID, kpl_[il], nb * ID * sizeof(float));
+            ++a;
+        }
+        q_.wait();
+        sn.full = true;
+    }
+    snaps_[dst] = std::move(sn);
 }
 
 int Engine::restore(int id) {
@@ -3992,12 +4153,20 @@ int Engine::restore(int id) {
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
     // the incomplete block's raw indexer keys back into the ring (save() kept them)
     const int P = h.idx_pool, ID = h.idx_dim, p = (int) sn.toks.size();
+    const size_t rowb = (size_t) h.n_head_kv * kv_rb(kv_bits_), nb = (size_t) p / P;
     size_t a = 0;
     for (size_t il = 0; il < kraw_.size(); ++il) {
         if (!kraw_[il]) continue;
         if (!sn.ktail.empty())
             for (int t = p - p % P; t < p; ++t)
                 q_.memcpy(kraw_[il] + (size_t) (t % kring_) * ID, sn.ktail.data() + (a * P + (t % P)) * ID, ID * sizeof(float));
+        if (sn.full) {  // a stashed conversation: its K/V rows and pooled keys too
+            if (p) {
+                q_.memcpy(kc_[il], sn.kv.get() + (2 * a) * p * rowb, (size_t) p * rowb);
+                q_.memcpy(vc_[il], sn.kv.get() + (2 * a + 1) * p * rowb, (size_t) p * rowb);
+            }
+            if (nb) q_.memcpy(kpl_[il], sn.kp.get() + a * nb * ID, nb * ID * sizeof(float));
+        }
         ++a;
     }
     q_.wait();
@@ -8660,19 +8829,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
     MK("upload");
     // embedding -> the 4 streams
-    {
-        const int32_t * dt = f_tok_;
-        const uint8_t * ep = m_.tok_embd.p;
-        const size_t erb = m_.tok_embd.row_bytes;
-        float * r = f_res_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D / 32), [=](sycl::id<1> c) {
-            const int tt = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-            float v[32];
-            q::decode32(q::IQ4_NL, ep + (size_t) dt[tt] * erb + (e0 / 32) * 18, 0, v);
-            for (int j = 0; j < 32; ++j)
-                for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
-        });
-    }
+    embed_rows(q_, m_.tok_embd, f_tok_, T, D, 4, f_res_);
     int8_t * xq = f_q_;
     float * xd = f_qd_, * xs = f_qs_;
     const float * add_out = nullptr, * add_inj = nullptr;  // the previous block's output to combine into the residual
@@ -8694,6 +8851,11 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         }
         hcupmix(q_, T, lo, 264, up, f_xn_, f_mixed_, xq, xd, xs);
         MK("hc upmix");
+    };
+    // matrices of one format on the mixer's output: its int8 copy, or the floats for F32 / F16 / BF16 weights
+    auto mix_mv = [&](uint32_t kt, const FSegs & S) {
+        if (kt == q::F32 || kt == q::F16 || kt == q::BF16) fmvf(q_, kt, S, D, T, f_mixed_, D);
+        else fmv(q_, kt, S, D, T, xq, xd, xs);
     };
     static const bool nodefer = getenv("Q4_KPROF") || getenv("Q4_ROUTE_LOG") || getenv("Q4_PRED_LOG") || getenv("Q4_IDXPROF");
     // the deferred handoff (developer aids that wait inside the pass: off; tensor parallel: the exchange after the MoE
@@ -8760,9 +8922,9 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 2 * h.ssm_heads);
-                fmv(q_, L.qkv_gate.ktype, s1, D, T, xq, xd, xs);
+                mix_mv(L.qkv_gate.ktype, s1);
                 MK("dn qkvz");
-                fmv(q_, L.beta_alpha.ktype, s2, D, T, xq, xd, xs);
+                mix_mv(L.beta_alpha.ktype, s2);  // BF16 in some community quants
                 MK("dn ba");
             }
             static const bool rec2 = getenv("Q4_DREC2") != nullptr;  // fused conv + recurrence: measured slower (16 work-groups)
@@ -8784,10 +8946,20 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("dn out");
         } else {
             FSegs s1, sk;
-            s1.add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
-            s1.add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
-            s1.add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
-            fmv(q_, L.wq.ktype, s1, D, T, xq, xd, xs);
+            // one launch for neighbours of the same format (some quants keep q at fewer bits than k and v)
+            uint32_t kt = L.wq.ktype;
+            auto add = [&](const Wt & w, float * y, int ldy) {
+                if (w.ktype != kt) {
+                    mix_mv(kt, s1);
+                    s1 = FSegs{};
+                    kt = w.ktype;
+                }
+                s1.add(w, y, ldy);
+            };
+            add(L.wq, f_qf_, h.n_head * 2 * h.head_dim);
+            add(L.wk, f_kf_, h.n_head_kv * h.head_dim);
+            add(L.wv, f_vf_, h.n_head_kv * h.head_dim);
+            mix_mv(kt, s1);
             MK("qsa qkv");
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);

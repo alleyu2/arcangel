@@ -17,11 +17,37 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace {
 
+// ink_open_shared: engines on several cards in one SYCL context, sharing the lead model's host experts and n-gram
+// table. Every handle holds it, so the handles close in any order; the lead model and the queues go with the last.
+struct Shared {
+    sycl::context ctx;
+    std::vector<std::unique_ptr<sycl::queue>> qs;  // one a card (stable addresses: Model keeps a reference)
+    std::unique_ptr<ink::qwen4::Model> lead;       // the model whose pinned host copies every engine reads
+    explicit Shared(const sycl::context & c) : ctx(c) {}
+    ~Shared() { lead.reset(); }
+};
+
+// One SYCL context per set of cards for the whole process. A new context loads the kernels into each card's memory
+// again, and destroying it does not give all of that back: ~50 MiB a card lost per close and reopen (measured over
+// repeated ink_open_shared / ink_close cycles). One engine uses the runtime's default context, which lives as long as
+// the process; this does the same for ink_open_shared. Never freed (no SYCL teardown in static destructors at exit).
+sycl::context shared_context(const std::vector<sycl::device> & dv) {
+    static std::mutex mu;
+    static auto * ctxs = new std::vector<std::pair<std::vector<sycl::device>, sycl::context>>();
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto & [d, c] : *ctxs)
+        if (d == dv) return c;
+    ctxs->emplace_back(dv, sycl::context(dv));
+    return ctxs->back().second;
+}
+
 struct Handle {
+    std::shared_ptr<Shared> shared;  // ink_open_shared (declared first: outlives the model and engine below)
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
     std::unique_ptr<ink::Model> own_model;
@@ -145,6 +171,51 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         g_error = e.what();
         return nullptr;
     }
+}
+
+// Qwen4 on n cards in one process (n >= 1): one engine a card (devs: ARCANGEL_DEVICE numbering), each with its own
+// context length and K/V bits, sharing one pinned host copy of the experts and one mapping of the n-gram table (the
+// first card's model loads them; the others load only their VRAM weights). out[i] receives card i's handle, a normal
+// engine handle (every ink_* call, ink_close). Returns n, or -1 (ink_error) with no handle left open.
+int ink_open_shared(const char * path, int n, const int * devs, const int * n_ctx, int prompt_chunk, const int * kv_bits,
+                    void ** out) {
+    return guarded([&] {
+        if (n < 1) throw std::runtime_error("ink_open_shared: no cards");
+        const std::vector<sycl::device> gpus = ink::level_zero_gpus();
+        std::vector<sycl::device> dv;
+        for (int i = 0; i < n; ++i) {
+            if (devs[i] < 0 || devs[i] >= (int) gpus.size())
+                throw std::runtime_error("ink_open_shared: device " + std::to_string(devs[i]) + ": only " +
+                                         std::to_string(gpus.size()) + " Level Zero GPU(s)");
+            for (int j = 0; j < i; ++j)
+                if (devs[j] == devs[i]) throw std::runtime_error("ink_open_shared: device " + std::to_string(devs[i]) + " twice");
+            dv.push_back(gpus[devs[i]]);
+        }
+        {
+            ink::GgufFile f(path);
+            if (!f.find("general.architecture") || f.get("general.architecture").s != "qwen4exp")
+                throw std::runtime_error("ink_open_shared: Qwen4 models only");
+        }
+        auto sh = std::make_shared<Shared>(shared_context(dv));
+        for (int i = 0; i < n; ++i) sh->qs.push_back(std::make_unique<sycl::queue>(ink::make_queue_in(sh->ctx, dv[i])));
+        sh->lead = std::make_unique<ink::qwen4::Model>(*sh->qs[0], path);
+        std::vector<std::unique_ptr<Handle>> hs;
+        for (int i = 0; i < n; ++i) {
+            auto h = std::make_unique<Handle>();
+            h->shared = sh;
+            h->q = *sh->qs[i];
+            const ink::qwen4::Model * m = sh->lead.get();
+            if (i > 0) {
+                h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path, 0, 1, sh->lead.get());
+                m = h->q4m.get();
+            }
+            const int kb = kv_bits[i] == 8 || kv_bits[i] == 4 ? kv_bits[i] : 16;
+            h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *m, n_ctx[i], prompt_chunk, kb);
+            hs.push_back(std::move(h));
+        }
+        for (int i = 0; i < n; ++i) out[i] = hs[i].release();
+        return n;
+    });
 }
 
 void ink_close(void * hp) { delete (Handle *) hp; }
@@ -540,8 +611,14 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->mistral5) throw std::runtime_error("mistral5: conversation stashes are unavailable");
-        if (h->q4) throw std::runtime_error("qwen4: stashing conversations is not implemented");
+        if (h->mistral5) {
+            h->mistral5->stash(src, dst);
+            return 0;
+        }
+        if (h->q4) {
+            h->q4->stash(src, dst);
+            return 0;
+        }
         auto it = h->snaps.find(src);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
         if (h->tp) {
@@ -580,6 +657,59 @@ int ink_stash(void * hp, int src, int dst) {
     });
 }
 
+// Session cache on disk (Qwen4; server/session_cache.py). ink_kv_layout fills out[8] = {format, attention layers,
+// bytes of one token's K and V (all layers), bytes of one pooled indexer block (all layers), pool, bytes of the
+// recurrent state blob, kv_bits, n_ctx}; -1 (ink_error) where there is no session cache (Inkling, tensor parallel).
+int ink_kv_layout(void * hp, long long * out) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        int64_t o[8];
+        h->q4->kv_layout(o);
+        for (int i = 0; i < 8; ++i) out[i] = (long long) o[i];
+        return 0;
+    });
+}
+// the live sequence's K/V rows [p0, p1) and pooled blocks [b0, b1) to dst, [layer][K rows | V rows | pooled]
+int ink_rows_read(void * hp, int p0, int p1, int b0, int b1, void * dst) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->rows_read(p0, p1, b0, b1, dst);
+        return 0;
+    });
+}
+int ink_rows_write(void * hp, int p0, int p1, int b0, int b1, const void * src) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->rows_write(p0, p1, b0, b1, src);
+        return 0;
+    });
+}
+// snapshot `id`'s recurrent state as one blob (ink_kv_layout out[5] bytes), and back into snapshot `id` with its tokens
+int ink_state_save(void * hp, int id, void * dst) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_save(id, dst);
+        return 0;
+    });
+}
+int ink_state_load(void * hp, int id, const int32_t * toks, int n, const void * src) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4) throw std::runtime_error("session cache: Qwen4 models only");
+        h->q4->state_load(id, toks, n, src);
+        return 0;
+    });
+}
+// host RAM a stashed conversation takes per token (Qwen4, Mistral 5 Nano; 0: the caller's own estimate, Inkling)
+long long ink_stash_bytes_per_token(void * hp) {
+    auto * h = (Handle *) hp;
+    if (h && h->mistral5) return (long long) h->mistral5->stash_bytes_per_token();
+    return h && h->q4 ? (long long) h->q4->stash_bytes_per_token() : 0;
+}
 int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;

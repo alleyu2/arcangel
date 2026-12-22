@@ -29,6 +29,10 @@ public:
     void save(int id, int pos);
     int restore(int id);
     void drop(int id);
+    // Snapshot src plus the K/V rows below its position, kept in host RAM as dst: restore(dst) brings the whole
+    // conversation back whatever ran since.
+    void stash(int src, int dst);
+    size_t stash_bytes_per_token() const;
 
 private:
     struct Impl;

@@ -494,7 +494,27 @@ struct Engine::Impl {
         bool device = false;
         int pos = 0;
         std::vector<float> state, hidden;
+        // stashes only: every attention layer's K/V rows [0, pos), one array after the other (each_kv's order).
+        // Shared, never written once filled.
+        std::shared_ptr<uint8_t[]> rows;
     };
+    // f(array, bytes a token) for each per-position array of the attention layers, the MTP block's too
+    template <typename F> void each_kv(F f) const {
+        for (const auto & l : layers) {
+            if (l.keys) {
+                f((uint8_t *) l.keys, head_dim * sizeof(sycl::half));
+                f((uint8_t *) l.values, head_dim * sizeof(sycl::half));
+                f((uint8_t *) l.index_keys, idx_dim * sizeof(sycl::half));
+            } else if (l.keys8) {
+                f((uint8_t *) l.keys8, (size_t) head_dim);
+                f((uint8_t *) l.values8, (size_t) head_dim);
+                f((uint8_t *) l.index_keys8, (size_t) idx_dim);
+                f((uint8_t *) l.key_scales, head_dim / 32 * sizeof(float));
+                f((uint8_t *) l.value_scales, head_dim / 32 * sizeof(float));
+                f((uint8_t *) l.index_scales, idx_dim / 32 * sizeof(float));
+            }
+        }
+    }
     std::map<int, Snapshot> snapshots;
     std::optional<Snapshot> check_base;
     std::vector<int32_t> check_tokens;
@@ -1115,41 +1135,40 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
     const size_t free = describe(queue.get_device()).free_bytes;
     const int auto_vram = free > 1024 * mib ? (int) ((free - 1024 * mib) / mib) : 256;
     const size_t vram = (size_t) setting("ARCANGEL_MISTRAL5_GPU_MB", auto_vram, 131072) * mib;
+    // Each layer's expert sizes: all native, or a hybrid's hot experts plus its cold file's.
+    std::vector<ExpertSlots> slots(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto & l = layers[i];
+        if (!l.expert_hidden) continue;
+        const size_t native = (l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes) / l.expert_up.tensor->ne[2];
+        slots[i] = {native, native, (size_t) n_experts};
+        if (l.cold_up.tensor)
+            slots[i] = {native, (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2],
+                        (size_t) hot};
+    }
     // RAM tier: every expert when it fits, leaving 6 GiB of the memory available now to the rest of the system.
+    const auto every = expert_ram_all(slots, (size_t) n_experts);
     size_t all_experts = 0;
-    for (const auto & l : layers)
-        if (l.expert_hidden) {
-            const size_t native = l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes;
-            if (!l.cold_up.tensor) all_experts += native;
-            else all_experts += native / l.expert_up.tensor->ne[2] * hot +
-                                (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2] * (n_experts - hot);
-        }
+    for (const auto & b : every) all_experts += b[0] + b[1];
     const size_t headroom = 6144 * mib, avail = available_memory();
     const size_t auto_ram = std::clamp(std::min(all_experts + 64 * mib, avail > headroom ? avail - headroom : 0),
                                        2048 * mib, std::max(all_experts + 64 * mib, 2048 * mib));
     const size_t ram = (size_t) setting("ARCANGEL_MISTRAL5_RAM_MB", (int) (auto_ram / mib), 524288) * mib;
     std::vector<size_t> host_budget(layers.size(), expert_layers ? ram / expert_layers : 0);
     std::vector<size_t> native_host(layers.size(), SIZE_MAX);
-    // Share RAM by routing spread: native IQ2 experts, or a hybrid's hot experts plus its cold file's.
-    if ((!mixed || (l_cold && hot)) && have_profile && ram < all_experts &&
-        setting("ARCANGEL_MISTRAL5_BALANCE", 1, 1)) {
-        std::vector<ExpertSlots> slots(layers.size());
-        for (size_t i = 0; i < layers.size(); ++i) {
-            const auto & l = layers[i];
-            if (!l.expert_hidden) continue;
-            const size_t native = (l.expert_up.tensor->n_bytes + l.expert_down.tensor->n_bytes) / l.expert_up.tensor->ne[2];
-            slots[i] = {native, native, (size_t) n_experts};
-            if (l.cold_up.tensor)
-                slots[i] = {native, (l.cold_up.tensor->n_bytes + l.cold_down.tensor->n_bytes) / l.cold_up.tensor->ne[2],
-                            (size_t) hot};
-        }
-        const auto budgets = expert_ram_budgets(slots, profile, ram, vram / expert_layers);
+    const auto assign = [&](const std::vector<std::array<size_t, 2>> & budgets) {
         for (size_t i = 0; i < layers.size(); ++i) {
             host_budget[i] = budgets[i][0] + budgets[i][1];
             if (layers[i].cold_up.tensor) native_host[i] = budgets[i][0];
         }
+    };
+    if (ram >= all_experts) {
+        assign(every);
+    } else if ((!mixed || (l_cold && hot)) && have_profile && setting("ARCANGEL_MISTRAL5_BALANCE", 1, 1)) {
+        // Share RAM by routing spread: native IQ2 experts, or a hybrid's hot experts plus its cold file's.
+        assign(expert_ram_budgets(slots, profile, ram, vram / expert_layers));
     }
-    size_t expert_vram = 0, expert_ram = 0;
+    size_t expert_vram = 0, expert_ram = 0, ram_slots = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
         auto & l = layers[i];
         if (l.expert_hidden) {
@@ -1158,8 +1177,10 @@ Engine::Impl::Impl(sycl::queue & q, const std::string & model, int n_ctx, int ch
                                                      native_host[i]);
             expert_vram += l.experts->device_bytes();
             expert_ram += l.experts->host_bytes();
+            ram_slots += l.experts->host_slots();
         }
     }
+    std::fprintf(stderr, "mistral5: RAM slots for %zu of %zu experts\n", ram_slots, (size_t) expert_layers * n_experts);
     queue.wait_and_throw();
     if (early_route && setting("ARCANGEL_MISTRAL5_COPY_QUEUE", 1, 1))
         copy_q.emplace(queue.get_context(), queue.get_device(),
@@ -2278,8 +2299,9 @@ void Engine::Impl::apply(const Snapshot & snap) {
     position = snap.pos;
 }
 
+// The rows from pos on are about to be overwritten: snapshots past it lose theirs. Stashes have their own copy.
 void Engine::Impl::invalidate(int pos) {
-    std::erase_if(snapshots, [pos](const auto & entry) { return entry.second.pos > pos; });
+    std::erase_if(snapshots, [pos](const auto & entry) { return entry.second.pos > pos && !entry.second.rows; });
 }
 
 void Engine::Impl::check_bounds(const int32_t * tokens, int count, int pos) const {
@@ -2489,6 +2511,16 @@ int Engine::restore(int id) {
     auto & e = *impl_;
     const auto it = e.snapshots.find(id);
     if (it == e.snapshots.end()) return -1;
+    if (const auto & snap = it->second; snap.rows) {
+        // another conversation's rows replace the live ones, which every plain snapshot relies on
+        std::erase_if(e.snapshots, [](const auto & entry) { return entry.second.pos > 0 && !entry.second.rows; });
+        e.position = -1;  // until apply: a failed copy leaves no usable sequence
+        const uint8_t * from = snap.rows.get();
+        e.each_kv([&](uint8_t * array, size_t bytes) {
+            if (snap.pos) e.queue.memcpy(array, from, snap.pos * bytes);
+            from += snap.pos * bytes;
+        });
+    }
     e.apply(it->second);
     e.check_base.reset();
     e.check_tokens.clear();
@@ -2496,5 +2528,29 @@ int Engine::restore(int id) {
 }
 
 void Engine::drop(int id) { impl_->snapshots.erase(id); }
+
+size_t Engine::stash_bytes_per_token() const {
+    size_t bytes = 0;
+    impl_->each_kv([&](uint8_t *, size_t b) { bytes += b; });
+    return bytes;
+}
+
+void Engine::stash(int src, int dst) {
+    auto & e = *impl_;
+    const auto it = e.snapshots.find(src);
+    if (it == e.snapshots.end()) throw std::runtime_error("mistral5: stash: no snapshot " + std::to_string(src));
+    Impl::Snapshot snap = it->second;
+    if (!snap.rows) {
+        const size_t n = snap.pos;
+        snap.rows = std::shared_ptr<uint8_t[]>(new uint8_t[std::max<size_t>(1, n * stash_bytes_per_token())]);
+        uint8_t * to = snap.rows.get();
+        e.each_kv([&](uint8_t * array, size_t bytes) {
+            if (n) e.queue.memcpy(to, array, n * bytes);
+            to += n * bytes;
+        });
+        e.queue.wait_and_throw();
+    }
+    e.snapshots.insert_or_assign(dst, std::move(snap));
+}
 
 }  // namespace ink::mistral5

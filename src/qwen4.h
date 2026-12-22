@@ -72,7 +72,10 @@ class Model {
 public:
     // path: the first shard; the second (the n-gram table) is found next to it. tp_n > 1: tensor-parallel shard tp_i of
     // tp_n (its part of every split weight; qwen4.cpp Model::Model)
-    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1);
+    // host_from: another (whole) model of the same file in the same SYCL context (one context holding both cards): this
+    // one loads only its VRAM weights and reads the experts (pinned host memory) and the n-gram table through it, so
+    // two engines on two cards hold one copy of them (ink_open_shared). It must outlive this model.
+    Model(sycl::queue & q, const std::string & path, int tp_i = 0, int tp_n = 1, const Model * host_from = nullptr);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -84,7 +87,8 @@ public:
     const uint8_t * ple_table = nullptr;
     uint32_t ple_type = 0;
     size_t ple_row_bytes = 0;
-    uint64_t device_bytes = 0, host_bytes = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;  // host_bytes: 0 with host_from (the experts are the other model's)
+    const sycl::queue & queue() const { return q_; }
 
 private:
     sycl::queue & q_;
@@ -111,6 +115,28 @@ public:
     virtual void save(int id) = 0;
     virtual int restore(int id) = 0;
     virtual void drop(int id) = 0;
+    // Conversation stashes (host RAM): snapshot src plus the K/V rows and indexer keys below its position, kept as dst;
+    // restore(dst) then brings the whole conversation back whatever ran since. stash_bytes_per_token: what that costs.
+    virtual void stash(int src, int dst) = 0;
+    virtual size_t stash_bytes_per_token() const = 0;
+    // Session cache on disk (server/session_cache.py): the layout a saved conversation must match (out[8], see
+    // SESSION_FORMAT), the live sequence's K/V rows [p0, p1) and pooled indexer blocks [b0, b1) as one blob
+    // ([attention layer][K rows | V rows | pooled blocks]) and back, and a snapshot's recurrent state as one blob and
+    // back into snapshot `id` (with its tokens; restore(id) then makes it live over the rows written).
+    virtual void kv_layout(int64_t * out) const { (void) out; throw std::runtime_error("qwen4: no session cache here"); }
+    virtual void rows_read(int p0, int p1, int b0, int b1, void * dst) {
+        (void) p0, (void) p1, (void) b0, (void) b1, (void) dst;
+        throw std::runtime_error("qwen4: no session cache here");
+    }
+    virtual void rows_write(int p0, int p1, int b0, int b1, const void * src) {
+        (void) p0, (void) p1, (void) b0, (void) b1, (void) src;
+        throw std::runtime_error("qwen4: no session cache here");
+    }
+    virtual void state_save(int id, void * dst) { (void) id, (void) dst; throw std::runtime_error("qwen4: no session cache here"); }
+    virtual void state_load(int id, const int32_t * toks, int n, const void * src) {
+        (void) id, (void) toks, (void) n, (void) src;
+        throw std::runtime_error("qwen4: no session cache here");
+    }
     virtual int restore_pos_probe() const = 0;
     virtual const Hp & hp() const = 0;
     virtual void reset() = 0;
@@ -175,6 +201,15 @@ public:
     void save(int id) override;
     int restore(int id) override;
     void drop(int id) override { snaps_.erase(id); }
+    void stash(int src, int dst) override;
+    size_t stash_bytes_per_token() const override;
+    // bump when the rows' or the state's layout changes (kv_rb, Snap members, their order)
+    static constexpr int SESSION_FORMAT = 1;
+    void kv_layout(int64_t * out) const override;
+    void rows_read(int p0, int p1, int b0, int b1, void * dst) override;
+    void rows_write(int p0, int p1, int b0, int b1, const void * src) override;
+    void state_save(int id, void * dst) override;
+    void state_load(int id, const int32_t * toks, int n, const void * src) override;
     int restore_pos_probe() const override { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)
@@ -234,6 +269,11 @@ private:
         // the indexer's raw keys of the incomplete last block (the ring overwrites them once the sequence runs on
         // kring_ positions): [attention layer][pool] rows of idx_dim
         std::vector<float> ktail;
+        // stashes only (stash()): K then V rows [0, pos) of each attention layer, and its pooled keys [0, pos / pool).
+        // Shared, so copying a Snap is cheap; never written after stash() fills them.
+        std::shared_ptr<uint8_t[]> kv;
+        std::shared_ptr<float[]> kp;
+        bool full = false;
     };
     std::map<int, Snap> snaps_;
 
